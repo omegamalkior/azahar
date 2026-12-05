@@ -346,6 +346,13 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
     src_params.height = config.output_height;
     src_params.is_tiled = !config.input_linear;
     src_params.pixel_format = PixelFormatFromGPUPixelFormat(config.input_format);
+    // Linear -> tiled with crop_input_lines and a narrower output: the source lines are
+    // output_width long and input_width is the tiled destination's row length.
+    if (config.input_linear && !config.dont_swizzle && config.crop_input_lines &&
+        !config.flip_vertically && config.scaling == config.NoScale &&
+        config.input_width.Value() > config.output_width.Value()) {
+        src_params.stride = config.output_width.Value();
+    }
     src_params.UpdateParams();
 
     DebugOpScope op_scope(*this, SurfaceOp::DisplayTransfer, src_params.addr, src_params.end,
@@ -361,6 +368,13 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
     dst_params.is_tiled = config.input_linear != config.dont_swizzle;
     dst_params.pixel_format = PixelFormatFromGPUPixelFormat(config.output_format);
     dst_params.sample_count = sample_count;
+    // Linear -> tiled with crop_input_lines: the tiled output keeps the input line length as
+    // its row stride (same rule as the software blitter).
+    if (config.input_linear && !config.dont_swizzle && config.crop_input_lines &&
+        !config.flip_vertically && config.scaling == config.NoScale &&
+        config.input_width.Value() > dst_params.width) {
+        dst_params.stride = config.input_width.Value();
+    }
     dst_params.UpdateParams();
 
     // Using flip_vertically alongside crop_input_lines produces skewed output on hardware.

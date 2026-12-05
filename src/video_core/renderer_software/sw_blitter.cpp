@@ -137,10 +137,10 @@ void SwBlitter::DisplayTransfer(const Pica::DisplayTransferConfig& config) {
         return;
     }
 
-    if (config.input_height == 0) {
-        LOG_CRITICAL(HW_GPU, "zero input height");
-        return;
-    }
+    // The input height is not used for the copy itself (the output size drives it); RetroArch's
+    // 3DS driver leaves it 0 and its transfers work on hardware, so only the flush size uses it.
+    const u32 input_height =
+        config.input_height != 0 ? config.input_height.Value() : config.output_height.Value();
 
     if (config.output_width == 0) {
         LOG_CRITICAL(HW_GPU, "zero output width");
@@ -182,7 +182,7 @@ void SwBlitter::DisplayTransfer(const Pica::DisplayTransferConfig& config) {
     const u32 output_height = config.output_height >> vertical_scale;
 
     const u32 input_size =
-        config.input_width * config.input_height * BytesPerPixel(config.input_format);
+        config.input_width * input_height * BytesPerPixel(config.input_format);
     const u32 output_size = output_width * output_height * BytesPerPixel(config.output_format);
 
     rasterizer->FlushRegion(config.GetPhysicalInputAddress(), input_size);
@@ -216,9 +216,20 @@ void SwBlitter::DisplayTransfer(const Pica::DisplayTransferConfig& config) {
                 if (!config.dont_swizzle) {
                     // Interpret the input as linear and the output as tiled
                     u32 coarse_y = output_y & ~7;
-                    u32 stride = output_width * dst_bytes_per_pixel;
+                    // With crop_input_lines the tiled output keeps the input line length as its
+                    // row stride (RetroArch's 3DS driver uploads a 240-wide frame into a 256-wide
+                    // texture this way and shows correctly on hardware).
+                    u32 stride = (config.crop_input_lines && !config.flip_vertically &&
+                                          config.input_width > output_width
+                                      ? config.input_width.Value()
+                                      : output_width) *
+                                 dst_bytes_per_pixel;
 
-                    src_offset = (input_x + input_y * config.input_width) * src_bytes_per_pixel;
+                    const u32 src_stride = (config.crop_input_lines && !config.flip_vertically &&
+                                            config.input_width > output_width)
+                                               ? output_width
+                                               : config.input_width.Value();
+                    src_offset = (input_x + input_y * src_stride) * src_bytes_per_pixel;
                     dst_offset = VideoCore::GetMortonOffset(x, output_y, dst_bytes_per_pixel) +
                                  coarse_y * stride;
                 } else {

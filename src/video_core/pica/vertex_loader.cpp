@@ -45,6 +45,10 @@ VertexLoader::VertexLoader(Memory::MemorySystem& memory_, const PipelineRegs& re
                     attribute_config.GetFormat(attribute_index);
                 vertex_attribute_elements[attribute_index] =
                     attribute_config.GetNumElements(attribute_index);
+                // An attribute that a loader reads is not fixed, even when its bit in the
+                // fixed-attribute mask is set: RetroArch's 3DS driver sets all 12 mask bits and
+                // still feeds its sprites from the loaders.
+                vertex_attribute_is_default[attribute_index] = false;
                 offset += attribute_config.GetStride(attribute_index);
             } else if (attribute_index < 16) {
                 // Attribute ids 12, 13, 14 and 15 signify 4, 8, 12 and 16-byte paddings,

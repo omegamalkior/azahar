@@ -57,6 +57,12 @@ public:
     /// Processes queued texture uploads
     void TickFrame();
 
+    /// Local change (2026-12-11): drops queued uploads; they point into a rasterizer cache that a
+    /// rewind load is about to destroy (the manager itself is kept, see core.cpp).
+    void DropPendingUploads() {
+        async_uploads.clear();
+    }
+
     /// Searches the load directory assigned to program_id for any custom textures and loads them
     void FindCustomTextures();
 

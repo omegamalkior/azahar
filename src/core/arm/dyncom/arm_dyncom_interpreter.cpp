@@ -948,6 +948,15 @@ unsigned InterpreterMainLoop(ARMul_State* cpu) {
 #define SET_PC (cpu->Reg[15] = cpu->Reg[15] + 8 + inst_cream->signed_immed_24)
 #define SHIFTER_OPERAND inst_cream->shtop_func(cpu, inst_cream->shifter_operand)
 
+#ifdef HAVE_LIBRETRO
+extern bool harness_prof_on;
+void harness_prof_step(u32 pc, u32 lr, u32 sp);
+#define HARNESS_PROF                                                                               \
+    if (harness_prof_on)                                                                           \
+        harness_prof_step(cpu->Reg[15], cpu->Reg[14], cpu->Reg[13])
+#else
+#define HARNESS_PROF
+#endif
 #define FETCH_INST                                                                                 \
     if (inst_base->br != TransExtData::NON_BRANCH)                                                 \
         goto DISPATCH;                                                                             \
@@ -978,6 +987,7 @@ unsigned InterpreterMainLoop(ARMul_State* cpu) {
     GDB_BP_CHECK;                                                                                  \
     if (num_instrs >= cpu->NumInstrsToExecute)                                                     \
         goto END;                                                                                  \
+    HARNESS_PROF;                                                                                  \
     num_instrs++;                                                                                  \
     goto* InstLabel[inst_base->idx]
 #else
@@ -985,6 +995,7 @@ unsigned InterpreterMainLoop(ARMul_State* cpu) {
     GDB_BP_CHECK;                                                                                  \
     if (num_instrs >= cpu->NumInstrsToExecute)                                                     \
         goto END;                                                                                  \
+    HARNESS_PROF;                                                                                  \
     num_instrs++;                                                                                  \
     switch (inst_base->idx) {                                                                      \
     case 0:                                                                                        \

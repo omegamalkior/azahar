@@ -40,6 +40,8 @@ ConfigureGeneral::ConfigureGeneral(QWidget* parent)
     ui->emulation_speed_display_label->setMinimumWidth(width);
     ui->emulation_speed_combo->setVisible(!Settings::IsConfiguringGlobal());
     ui->screenshot_combo->setVisible(!Settings::IsConfiguringGlobal());
+    ui->toggle_rewind->setVisible(Settings::IsConfiguringGlobal());
+    ui->rewind_memory_layout->setVisible(Settings::IsConfiguringGlobal());
 #ifndef __unix__
     ui->toggle_gamemode->setVisible(false);
 #endif
@@ -99,6 +101,9 @@ void ConfigureGeneral::SetConfiguration() {
 #ifdef __unix__
         ui->toggle_gamemode->setChecked(Settings::values.enable_gamemode.GetValue());
 #endif
+        ui->toggle_rewind->setChecked(Settings::values.rewind_enabled.GetValue());
+        ui->rewind_memory_mb->setValue(
+            static_cast<int>(Settings::values.rewind_memory_mb.GetValue()));
     }
 
     if (Settings::values.frame_limit.GetValue() == 0) {
@@ -189,6 +194,8 @@ void ConfigureGeneral::ApplyConfiguration() {
 #ifdef __unix__
         Settings::values.enable_gamemode = ui->toggle_gamemode->isChecked();
 #endif
+        Settings::values.rewind_enabled = ui->toggle_rewind->isChecked();
+        Settings::values.rewind_memory_mb = static_cast<u32>(ui->rewind_memory_mb->value());
     }
 }
 

@@ -9,6 +9,9 @@
 #include <optional>
 #include <thread>
 #include <unordered_map>
+#include <QDateTime>
+#include <QFileInfo>
+#include <QTimer>
 #include <QFileDialog>
 #include <QFutureWatcher>
 #include <QIcon>
@@ -1025,6 +1028,16 @@ void GMainWindow::InitializeHotkeys() {
         SetTurboEnabled(held);
     };
     hotkey_registry.SetHoldCallback(main_window, turbo_hold, turbo_callback);
+
+    // Local change (2026-12-11): Rewind, hold to step back through in-memory snapshots
+    // (core/rewind.cpp), release to resume. Keyboard (default F9) or a controller button.
+    const QString rewind_hold = QStringLiteral("Rewind");
+    hotkey_registry.SetHoldCallback(main_window, rewind_hold, [this](bool held) {
+        if (held && !emulation_running) {
+            return;
+        }
+        system.SetRewindHeld(held);
+    });
 }
 
 void GMainWindow::SetDefaultUIGeometry() {
@@ -1085,6 +1098,16 @@ void GMainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
             auto_paused = false;
             OnResumeGame(false);
         }
+    }
+    // Local change (2026-11-26): resume on focus. Built-in version of the OoT3D-AspectAuto
+    // helper's "auto-unpause": when Azahar comes back to the foreground and emulation is paused,
+    // continue it. Unlike the helper this knows the real pause state and resumes directly, so it
+    // can never toggle a running game into pause. Not done while a dialog is waiting for an answer.
+    if (state == Qt::ApplicationActive && system.frame_limiter.IsFrameAdvancing() &&
+        QApplication::activeModalWidget() == nullptr) {
+        LOG_INFO(Frontend, "Back in focus while paused: resuming emulation");
+        auto_paused = false;
+        OnResumeGame(false);
     }
     if (UISettings::values.mute_when_in_background) {
         if (!Settings::values.audio_muted &&
@@ -1177,6 +1200,276 @@ bool GApplicationEventFilter::eventFilter(QObject* object, QEvent* event) {
 void GMainWindow::ConnectAppEvents() {
     filter->hotkey_registry = &hotkey_registry;
     QGuiApplication::instance()->installEventFilter(filter);
+
+    // ---------------------------------------------------------------------------------------
+    // Local change (2026-11-26): the rest of the "OoT3D-AspectAuto" helper, built in.
+    // Applies only while OoT3D (JPN / USA / EUR) is the running title.
+    //  1. Save before exit: the "Exit Azahar" action (its hotkey or File > Exit) or both stick
+    //     clicks (L3 + R3, while Azahar is the focused application) first make a Quick Save
+    //     (un-pausing if needed), wait until the state file is complete, then close Azahar.
+    //     If no state shows up within 8 s Azahar stays open; a second request within 30 s
+    //     closes it anyway.
+    //  2. Auto-load at game start: about a second after the game boots, the quick-save slot is
+    //     loaded if it was made by this same build AND is newer than the mod files in
+    //     load/mods/<title>/ (a state restores the code it was saved with). Otherwise nothing
+    //     happens and no dialog is shown. Set AZAHAR_NO_AUTOLOAD=1 to switch this off.
+    struct HelperState {
+        bool saving = false;
+        qint64 save_t0 = 0, deadline = 0, last_fail = 0, last_size = -1;
+        int stable = 0;
+        QString state_path;
+        bool was_running = false;
+        qint64 boot_seen = 0;
+        bool boot_pending = false;
+        qint64 combo_since = 0, pads_listed = 0;
+        bool combo_fired = false;
+#ifdef _WIN32
+        std::vector<DWORD> xpads;
+        std::vector<std::pair<UINT, DWORD>> jpads;
+#endif
+    };
+    auto hs = std::make_shared<HelperState>();
+    const auto oot3d_id = [this]() -> u64 {
+        if (!emulation_running || !system.IsPoweredOn()) {
+            return 0;
+        }
+        u64 id = 0;
+        if (system.GetAppLoader().ReadProgramId(id) != Loader::ResultStatus::Success) {
+            return 0;
+        }
+        return (id == 0x0004000000033400ULL || id == 0x0004000000033500ULL ||
+                id == 0x0004000000033600ULL)
+                   ? id
+                   : 0;
+    };
+    const auto request_exit = [this, hs, oot3d_id](const char* source) {
+        const u64 id = oot3d_id();
+        if (id == 0) {
+            close();
+            return;
+        }
+        if (hs->saving) {
+            return;
+        }
+        LOG_INFO(Frontend, "Exit asked for with {}: saving a state first", source);
+        if (system.frame_limiter.IsFrameAdvancing()) {
+            OnResumeGame(false);
+        }
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        hs->state_path = QString::fromStdString(
+            fmt::format("{}{:016X}.{:02d}.cst",
+                        FileUtil::GetUserPath(FileUtil::UserPath::StatesDir), id, 0));
+        hs->saving = true;
+        hs->save_t0 = now;
+        hs->deadline = now + 8000;
+        hs->last_size = -1;
+        hs->stable = 0;
+        ui->action_Quick_Save->trigger();
+    };
+    // Runs after the constructor: action_Exit is connected to close() in ConnectMenuEvents.
+    QTimer::singleShot(0, this, [this, request_exit] {
+        QObject::disconnect(ui->action_Exit, &QAction::triggered, this, nullptr);
+        connect(ui->action_Exit, &QAction::triggered, this,
+                [request_exit] { request_exit("the Exit action"); });
+    });
+
+    auto* helper_timer = new QTimer(this);
+    helper_timer->setInterval(20);
+    connect(helper_timer, &QTimer::timeout, this, [this, hs, oot3d_id, request_exit] {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const u64 id = oot3d_id();
+
+        // --- save before exit: wait for the state file ---
+        if (hs->saving) {
+            const QFileInfo fi(hs->state_path);
+            if (fi.exists() && fi.size() > 0 &&
+                fi.lastModified().toMSecsSinceEpoch() >= hs->save_t0 - 200) {
+                if (fi.size() == hs->last_size) {
+                    hs->stable++;
+                } else {
+                    hs->stable = 0;
+                    hs->last_size = fi.size();
+                }
+                if (hs->stable >= 5) {
+                    hs->saving = false;
+                    LOG_INFO(Frontend, "State saved ({} KB): closing Azahar", fi.size() / 1024);
+                    close();
+                    return;
+                }
+            }
+            if (hs->saving && now > hs->deadline) {
+                hs->saving = false;
+                if (hs->last_fail != 0 && now - hs->last_fail < 30000) {
+                    LOG_WARNING(Frontend, "Second exit request without a new state: closing");
+                    close();
+                    return;
+                }
+                hs->last_fail = now;
+                LOG_WARNING(Frontend, "No new save state within 8 s: not exiting. Ask again "
+                                      "within 30 s to exit anyway.");
+                statusBar()->showMessage(
+                    tr("The state was not saved, so Azahar stays open. Exit again to close anyway."),
+                    8000);
+            }
+        }
+
+        // --- auto-load at game start ---
+        // One auto-load per real game start. emulation_running stays true while a state loads
+        // (the title id does not: the system restarts for a moment), so it marks the boot.
+        if (emulation_running != hs->was_running) {
+            hs->was_running = emulation_running;
+            hs->boot_pending = emulation_running;
+            hs->boot_seen = now;
+        }
+        if (hs->boot_pending && now - hs->boot_seen > 30000) {
+            hs->boot_pending = false; // not OoT3D, or it never came up
+        }
+        if (hs->boot_pending && id != 0 && now - hs->boot_seen >= 1200) {
+            hs->boot_pending = false;
+            if (!qEnvironmentVariableIsSet("AZAHAR_NO_AUTOLOAD")) {
+                const auto states = Core::ListSaveStates(id, movie.GetCurrentMovieID());
+                const auto it = std::find_if(states.begin(), states.end(),
+                                             [](const auto& st) { return st.slot == 0; });
+                if (it == states.end()) {
+                    LOG_INFO(Frontend, "Auto-load: no quick save for this game");
+                } else if (it->status != Core::SaveStateInfo::ValidationStatus::OK) {
+                    LOG_INFO(Frontend,
+                             "Auto-load skipped: the quick save was made by another Azahar "
+                             "build ({})",
+                             it->build_name);
+                } else {
+                    const std::string mod_dir =
+                        fmt::format("{}mods/{:016X}/",
+                                    FileUtil::GetUserPath(FileUtil::UserPath::LoadDir), id);
+                    qint64 newest_mod = 0;
+                    for (const char* f : {"exefs/code.ips", "exefs/code.bps", "exheader.bin",
+                                          "code.ips", "code.bps"}) {
+                        const QFileInfo mi(QString::fromStdString(mod_dir + f));
+                        if (mi.exists()) {
+                            newest_mod = std::max<qint64>(newest_mod,
+                                                          mi.lastModified().toSecsSinceEpoch());
+                        }
+                    }
+                    if (static_cast<qint64>(it->time) <= newest_mod) {
+                        LOG_INFO(Frontend,
+                                 "Auto-load skipped: the mod's code is newer than the quick save");
+                    } else {
+                        LOG_INFO(Frontend, "Auto-load: loading the quick save");
+                        ui->action_Quick_Load->trigger();
+                    }
+                }
+            }
+        }
+
+#ifdef _WIN32
+        // --- L3 + R3 = save and exit ---
+        if (id == 0 || hs->saving ||
+            QGuiApplication::applicationState() != Qt::ApplicationActive) {
+            hs->combo_since = 0;
+            hs->combo_fired = false;
+            return;
+        }
+        struct XState {
+            DWORD packet;
+            WORD buttons;
+            BYTE lt, rt;
+            SHORT lx, ly, rx, ry;
+        };
+        struct JoyInfoEx {
+            DWORD size, flags, x, y, z, r, u, v, buttons, button_number, pov, res1, res2;
+        };
+        struct JoyCapsW {
+            WORD mid, pid;
+            WCHAR name[32];
+            UINT xmin, xmax, ymin, ymax, zmin, zmax, num_buttons, period_min, period_max, rmin,
+                rmax, umin, umax, vmin, vmax, caps, max_axes, num_axes, max_buttons;
+            WCHAR reg_key[32];
+            WCHAR oem_vxd[260];
+        };
+        using XGetStateFn = DWORD(WINAPI*)(DWORD, XState*);
+        using JoyGetPosExFn = UINT(WINAPI*)(UINT, JoyInfoEx*);
+        using JoyGetDevCapsFn = UINT(WINAPI*)(UINT_PTR, JoyCapsW*, UINT);
+        static const XGetStateFn x_get_state = [] {
+            HMODULE m = LoadLibraryW(L"xinput1_4.dll");
+            if (!m) {
+                m = LoadLibraryW(L"xinput9_1_0.dll");
+            }
+            return m ? reinterpret_cast<XGetStateFn>(GetProcAddress(m, "XInputGetState"))
+                     : nullptr;
+        }();
+        static const HMODULE winmm = LoadLibraryW(L"winmm.dll");
+        static const JoyGetPosExFn joy_get_pos =
+            winmm ? reinterpret_cast<JoyGetPosExFn>(GetProcAddress(winmm, "joyGetPosEx"))
+                  : nullptr;
+        static const JoyGetDevCapsFn joy_get_caps =
+            winmm ? reinterpret_cast<JoyGetDevCapsFn>(GetProcAddress(winmm, "joyGetDevCapsW"))
+                  : nullptr;
+
+        if (now - hs->pads_listed >= 3000) { // look for controllers every 3 seconds
+            hs->pads_listed = now;
+            hs->xpads.clear();
+            hs->jpads.clear();
+            if (x_get_state) {
+                for (DWORD i = 0; i < 4; i++) {
+                    XState st{};
+                    if (x_get_state(i, &st) == 0) {
+                        hs->xpads.push_back(i);
+                    }
+                }
+            }
+            if (joy_get_pos) {
+                for (UINT j = 0; j < 16; j++) {
+                    JoyInfoEx info{};
+                    info.size = sizeof(info);
+                    info.flags = 0x80; // buttons only
+                    if (joy_get_pos(j, &info) != 0) {
+                        continue;
+                    }
+                    DWORD mask = (1u << 10) | (1u << 11); // PlayStation / Nintendo: buttons 11, 12
+                    JoyCapsW caps{};
+                    if (joy_get_caps && joy_get_caps(j, &caps, sizeof(caps)) == 0) {
+                        if (caps.mid == 0x045E) {
+                            mask = (1u << 8) | (1u << 9); // Xbox style: buttons 9 and 10
+                        }
+                        if (caps.num_buttons < 10) {
+                            continue; // no stick clicks on this one
+                        }
+                    }
+                    hs->jpads.emplace_back(j, mask);
+                }
+            }
+        }
+        bool both = false;
+        for (const DWORD i : hs->xpads) {
+            XState st{};
+            if (x_get_state(i, &st) == 0 && (st.buttons & 0x00C0) == 0x00C0) {
+                both = true;
+            }
+        }
+        for (const auto& [j, mask] : hs->jpads) {
+            JoyInfoEx info{};
+            info.size = sizeof(info);
+            info.flags = 0x80;
+            if (joy_get_pos(j, &info) == 0 && (info.buttons & mask) == mask) {
+                both = true;
+            }
+        }
+        if (!both) {
+            hs->combo_since = 0;
+            hs->combo_fired = false;
+        } else {
+            if (hs->combo_since == 0) {
+                hs->combo_since = now;
+            }
+            // held for a moment, so a brush of both sticks does not count
+            if (!hs->combo_fired && now - hs->combo_since >= 80) {
+                hs->combo_fired = true;
+                request_exit("L3 + R3");
+            }
+        }
+#endif
+    });
+    helper_timer->start();
 
     connect(filter, &GApplicationEventFilter::FileOpen, this, &GMainWindow::OnFileOpen);
 }

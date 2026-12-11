@@ -87,6 +87,7 @@ void ConfigureEnhancements::SetConfiguration() {
     ui->toggle_preload_textures->setChecked(Settings::values.preload_textures.GetValue());
     ui->toggle_async_custom_loading->setChecked(Settings::values.async_custom_loading.GetValue());
     ui->disable_right_eye_render->setChecked(Settings::values.disable_right_eye_render.GetValue());
+    ui->oot3d_aspect_auto->setChecked(Settings::values.oot3d_aspect_auto.GetValue());
 }
 
 void ConfigureEnhancements::updateShaders(Settings::StereoRenderOption stereo_option) {
@@ -163,6 +164,9 @@ void ConfigureEnhancements::ApplyConfiguration() {
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.disable_right_eye_render,
                                              ui->disable_right_eye_render,
                                              disable_right_eye_render);
+    // Local change (2026-12-05): OoT3D aspect auto (see settings.h).
+    ConfigurationShared::ApplyPerGameSetting(&Settings::values.oot3d_aspect_auto,
+                                             ui->oot3d_aspect_auto, oot3d_aspect_auto);
 }
 
 void ConfigureEnhancements::SetupPerGameUI() {
@@ -180,6 +184,7 @@ void ConfigureEnhancements::SetupPerGameUI() {
             Settings::values.async_custom_loading.UsingGlobal());
         ui->disable_right_eye_render->setEnabled(
             Settings::values.disable_right_eye_render.UsingGlobal());
+        ui->oot3d_aspect_auto->setEnabled(Settings::values.oot3d_aspect_auto.UsingGlobal());
         return;
     }
 
@@ -205,6 +210,8 @@ void ConfigureEnhancements::SetupPerGameUI() {
     ConfigurationShared::SetColoredTristate(ui->disable_right_eye_render,
                                             Settings::values.disable_right_eye_render,
                                             disable_right_eye_render);
+    ConfigurationShared::SetColoredTristate(ui->oot3d_aspect_auto,
+                                            Settings::values.oot3d_aspect_auto, oot3d_aspect_auto);
 
     ConfigurationShared::SetColoredComboBox(
         ui->resolution_factor_combobox, ui->widget_resolution,

@@ -45,5 +45,6 @@ private:
     ConfigurationShared::CheckState preload_textures;
     ConfigurationShared::CheckState async_custom_loading;
     ConfigurationShared::CheckState disable_right_eye_render;
+    ConfigurationShared::CheckState oot3d_aspect_auto; // local change: OoT3D aspect auto
     QColor bg_color;
 };

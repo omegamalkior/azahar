@@ -3,11 +3,14 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <boost/serialization/array.hpp>
+#include <boost/serialization/binary_object.hpp>
+#include <boost/serialization/shared_ptr.hpp>
 #include <boost/serialization/vector.hpp>
 #include "common/common_types.h"
 #include "common/memory_ref.h"
@@ -24,6 +27,11 @@ class System;
 namespace AudioCore {
 class DspInterface;
 }
+
+namespace Core::RewindMem {
+/// Local change (2026-12-11): set while a rewind snapshot is (de)serialized (core/rewind.cpp).
+extern bool compact_archive;
+} // namespace Core::RewindMem
 
 namespace Memory {
 
@@ -133,11 +141,74 @@ struct PageTable {
 private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
+        if (Core::RewindMem::compact_archive) {
+            SerializeCompact(ar);
+            return;
+        }
         ar & pointers.refs;
         ar & attributes;
         ar & watchpoint_pages_map;
         for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {
             pointers.raw[i] = pointers.refs[i].GetPtr();
+        }
+    }
+
+    // Local change (2026-12-11): rewind snapshots store the page pointers as runs
+    // (count, backing memory, first offset) instead of 1M separate references.
+    template <class Archive>
+    void SerializeCompact(Archive& ar) {
+        ar& boost::serialization::make_binary_object(attributes.data(), sizeof(attributes));
+        ar & watchpoint_pages_map;
+        constexpr u32 n = static_cast<u32>(PAGE_TABLE_NUM_ENTRIES);
+        if constexpr (Archive::is_saving::value) {
+            // Runs are found on the raw pointers (kept equal to refs[i].GetPtr()), and are
+            // limited to the backing memory of their first page, so refs are read only once per
+            // run.
+            u32 i = 0;
+            while (i < n) {
+                const MemoryRef& start = pointers.refs[i];
+                const auto& first = start.GetBackingMem();
+                const u64 base = start.GetOffset();
+                u8* const p0 = pointers.raw[i];
+                u32 j = i + 1;
+                if (!first || !p0) {
+                    while (j < n && pointers.raw[j] == nullptr) {
+                        j++;
+                    }
+                } else {
+                    const u64 room = std::max<u64>(1, (start.GetSize() + CITRA_PAGE_SIZE - 1) /
+                                                          CITRA_PAGE_SIZE);
+                    const u32 limit = static_cast<u32>(std::min<u64>(n, i + room));
+                    while (j < limit && pointers.raw[j] == p0 + u64(j - i) * CITRA_PAGE_SIZE) {
+                        j++;
+                    }
+                }
+                u32 count = j - i;
+                std::shared_ptr<BackingMem> mem = first;
+                u64 off = base;
+                ar & count;
+                ar & mem;
+                ar & off;
+                i = j;
+            }
+        } else {
+            u32 i = 0;
+            while (i < n) {
+                u32 count{};
+                std::shared_ptr<BackingMem> mem;
+                u64 off{};
+                ar & count;
+                ar & mem;
+                ar & off;
+                for (u32 k = 0; k < count && i + k < n; k++) {
+                    pointers.refs[i + k] =
+                        mem ? MemoryRef(mem, off + u64(k) * CITRA_PAGE_SIZE) : MemoryRef();
+                }
+                i += count;
+            }
+            for (std::size_t k = 0; k < PAGE_TABLE_NUM_ENTRIES; k++) {
+                pointers.raw[k] = pointers.refs[k].GetPtr();
+            }
         }
     }
     friend class boost::serialization::access;
@@ -266,6 +337,10 @@ enum class FlushMode {
 
 class MemorySystem {
 public:
+    /// Local change (2026-12-11): after a rewind load (taken without the rasterizer flush), mark
+    /// every page uncached again, as the new rasterizer cache is empty.
+    void RewindUncacheAll();
+
     explicit MemorySystem(Core::System& system);
     ~MemorySystem();
 
@@ -725,6 +800,7 @@ private:
      * pointer of such virtual address
      */
     MemoryRef GetPointerForRasterizerCache(VAddr addr) const;
+
 
     class PhysMemRegionInfo {
     public:

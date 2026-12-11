@@ -26,8 +26,13 @@
 #include "core/hle/kernel/process.h"
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/memory.h"
+#include "core/rewind.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
+#ifdef HAVE_LIBRETRO
+extern u32 harness_watch_lo, harness_watch_hi;
+void harness_watch_hit(u32 vaddr, u32 size, u32 val);
+#endif
 
 SERIALIZE_EXPORT_IMPL(Memory::MemorySystem::BackingMemImpl<Memory::Region::FCRAM>)
 SERIALIZE_EXPORT_IMPL(Memory::MemorySystem::BackingMemImpl<Memory::Region::VRAM>)
@@ -102,7 +107,14 @@ class MemorySystem::Impl {
 public:
     // Visual Studio would try to allocate these on compile time
     // if they are std::array which would exceed the memory limit.
-    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(Memory::FCRAM_N3DS_SIZE);
+    // Local change (2026-12-11): write-tracked allocation, used by rewind (core/rewind.cpp).
+    struct TrackedDeleter {
+        void operator()(u8* p) const {
+            Core::RewindMem::FreeTracked(p);
+        }
+    };
+    std::unique_ptr<u8[], TrackedDeleter> fcram{
+        Core::RewindMem::AllocTracked(Memory::FCRAM_N3DS_SIZE)};
     std::unique_ptr<u8[]> vram = std::make_unique<u8[]>(Memory::VRAM_SIZE);
     std::unique_ptr<u8[]> n3ds_extra_ram = std::make_unique<u8[]>(Memory::N3DS_EXTRA_RAM_SIZE);
     std::unique_ptr<u8[]> dsp_ram = std::make_unique<u8[]>(Memory::DSP_RAM_SIZE);
@@ -350,8 +362,14 @@ private:
         bool save_n3ds_ram = Settings::values.is_new_3ds.GetValue();
         ar & save_n3ds_ram;
         ar& boost::serialization::make_binary_object(vram.get(), Memory::VRAM_SIZE);
-        ar& boost::serialization::make_binary_object(
-            fcram.get(), save_n3ds_ram ? Memory::FCRAM_N3DS_SIZE : Memory::FCRAM_SIZE);
+        // Local change (2026-12-11): rewind snapshots keep FCRAM outside the archive.
+        if (Archive::is_saving::value && Core::RewindMem::skip_fcram_on_save) {
+        } else if (Archive::is_loading::value && Core::RewindMem::fcram_load_source) {
+            std::memcpy(fcram.get(), Core::RewindMem::fcram_load_source, Memory::FCRAM_N3DS_SIZE);
+        } else {
+            ar& boost::serialization::make_binary_object(
+                fcram.get(), save_n3ds_ram ? Memory::FCRAM_N3DS_SIZE : Memory::FCRAM_SIZE);
+        }
         ar& boost::serialization::make_binary_object(
             n3ds_extra_ram.get(), save_n3ds_ram ? Memory::N3DS_EXTRA_RAM_SIZE : 0);
         ar& boost::serialization::make_binary_object(dsp_ram.get(), Memory::DSP_RAM_SIZE);
@@ -685,6 +703,11 @@ T MemorySystem::Read(const std::shared_ptr<PageTable>& page_table, const VAddr v
 template <typename T>
 void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAddr vaddr,
                          const T data) {
+#ifdef HAVE_LIBRETRO
+    // OoT3D harness (job 1, 2026-11-25): write watchpoint, libretro build only
+    if (harness_watch_hi && vaddr < harness_watch_hi && vaddr + sizeof(T) > harness_watch_lo)
+        harness_watch_hit(vaddr, sizeof(T), static_cast<u32>(data));
+#endif
     u8* page_pointer = page_table->pointers[vaddr >> CITRA_PAGE_BITS];
     if (page_pointer) {
         // NOTE: Avoid adding any extra logic to this fast-path block
@@ -982,6 +1005,22 @@ std::vector<VAddr> MemorySystem::PhysicalToVirtualAddressForRasterizer(PAddr add
               "Trying to use invalid physical address for rasterizer: {:08X} at PC 0x{:08X}", addr,
               impl->GetPC());
     return {};
+}
+
+void MemorySystem::RewindUncacheAll() {
+    impl->cache_marker = RasterizerCacheMarker{};
+    for (auto& page_table : impl->page_table_list) {
+        for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {
+            PageType& page_type = page_table->attributes[i];
+            if (page_type == PageType::RasterizerCachedMemory) {
+                page_type = PageType::Memory;
+                page_table->pointers[i] = GetPointerForRasterizerCache(
+                    static_cast<VAddr>(i << CITRA_PAGE_BITS));
+            } else if (page_type == PageType::RasterizerCachedMemoryWatchpoint) {
+                page_type = PageType::MemoryWatchpoint;
+            }
+        }
+    }
 }
 
 void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached) {

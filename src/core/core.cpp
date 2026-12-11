@@ -28,6 +28,7 @@
 #endif
 #include "core/cheats/cheats.h"
 #include "core/core.h"
+#include "core/rewind.h"
 #include "core/core_timing.h"
 #include "core/dumping/backend.h"
 #include "core/file_sys/ncch_container.h"
@@ -158,6 +159,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     }
     switch (signal) {
     case Signal::Reset: {
+        if (rewind) {
+            rewind->Clear(false);
+        }
         if (app_loader && app_loader->DoingInitialSetup()) {
             // Treat reset as shutdown if we are doing the initial setup
             return ResultStatus::ShutdownRequested;
@@ -190,6 +194,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         save_state_slot = param;
         save_state_request_time = std::chrono::steady_clock::now();
         save_state_request_status = SaveStateStatus::LOADING;
+        if (rewind) {
+            rewind->Clear(false); // local change: rewind history ends at a manual load
+        }
         break;
     }
     case Signal::Save: {
@@ -244,6 +251,17 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         LOG_ERROR(Core, "Cannot perform save state operation due to pending async operations");
         status_details = "Cannot perform save state operation due to pending async operations";
         return ResultStatus::ErrorSavestate;
+    }
+
+    // Local change (2026-12-11): rewind snapshots / hold-to-rewind (core/rewind.cpp).
+    if (save_state_request_status == SaveStateStatus::NONE) {
+        if (!rewind) {
+            rewind = std::make_unique<Rewind>(*this);
+        }
+        rewind->SetHeld(rewind_held);
+        if (rewind->Tick()) {
+            return ResultStatus::Success;
+        }
     }
 
     // All cores should have executed the same amount of ticks. If this is not the case an event was
@@ -698,7 +716,9 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         registered_image_interface = std::make_shared<Frontend::ImageInterface>();
     }
 
-    custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);
+    if (!custom_tex_manager) {
+        custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);
+    }
 
     auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");
     gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
@@ -828,6 +848,9 @@ void System::Shutdown(bool is_deserializing) {
 
     gpu.reset();
     if (!is_deserializing) {
+        if (rewind) {
+            rewind->Clear(true); // local change: free the rewind history on stop
+        }
         lle_modules.clear();
 #ifdef ENABLE_GDBSTUB
         GDBStub::Shutdown();
@@ -835,7 +858,11 @@ void System::Shutdown(bool is_deserializing) {
         perf_stats.reset();
         app_loader.reset();
     }
-    custom_tex_manager.reset();
+    if (!(is_deserializing && rewind_loading)) {
+        custom_tex_manager.reset(); // local change: rewind loads keep the HD texture index
+    } else if (custom_tex_manager) {
+        custom_tex_manager->DropPendingUploads();
+    }
     archive_manager.reset();
     service_manager.reset();
     dsp_core.reset();
@@ -998,6 +1025,16 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         num_cores = this->GetNumCores();
     }
     ar & num_cores;
+    // Local change (2026-12-11): section timings of rewind snapshots (logged by core/rewind.cpp)
+    const bool rw_time = rewind_serializing && Archive::is_saving::value;
+    auto rw_t = std::chrono::steady_clock::now();
+    auto rw_mark = [&](int i) {
+        if (rw_time) {
+            const auto n = std::chrono::steady_clock::now();
+            rewind_section_ms[i] = std::chrono::duration<double, std::milli>(n - rw_t).count();
+            rw_t = n;
+        }
+    };
 
     ar & lle_modules;
     Kernel::MemoryMode mem_mode{};
@@ -1017,13 +1054,20 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
 
     // Flush on save, don't flush on load
     const bool should_flush = !Archive::is_loading::value;
-    gpu->ClearAll(should_flush);
+    if (!(rewind_serializing && !Archive::is_loading::value)) {
+        // Local change: rewind snapshots leave the rasterizer cache alone (no stutter).
+        gpu->ClearAll(should_flush);
+    }
+    rw_mark(0);
     ar&* timing.get();
     for (u32 i = 0; i < num_cores; i++) {
         ar&* cpu_cores[i].get();
     }
+    rw_mark(1);
     ar&* service_manager.get();
+    rw_mark(2);
     ar&* archive_manager.get();
+    rw_mark(3);
 
     // NOTE: DSP doesn't like being destroyed and recreated. So instead we do an inline
     // serialization; this means that the DSP Settings need to match for loading to work.
@@ -1034,9 +1078,13 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         throw std::runtime_error("LLE audio not supported for save states");
     }
 
+    rw_mark(4);
     ar&* memory.get();
+    rw_mark(5);
     ar&* kernel.get();
+    rw_mark(6);
     ar&* gpu.get();
+    rw_mark(7);
     ar & movie;
 
     // This needs to be set from somewhere - might as well be here!
@@ -1046,7 +1094,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         timing->UnlockEventQueue();
         cheat_engine.Connect(cheats_pid);
 
-        if (Settings::values.custom_textures) {
+        if (Settings::values.custom_textures && !rewind_loading) {
             custom_tex_manager->FindCustomTextures();
         }
 

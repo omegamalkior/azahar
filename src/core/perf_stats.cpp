@@ -30,6 +30,7 @@ constexpr std::size_t IgnoreFrames = 5;
 namespace Core {
 
 bool PerfStats::game_frames_updated = true;
+std::atomic<u32> PerfStats::vblank_rate_multiplier{1};
 
 PerfStats::PerfStats(u64 title_id) : title_id(title_id) {}
 
@@ -206,7 +207,8 @@ PerfStats::Results PerfStats::GetLastStats() {
 double PerfStats::GetLastFrameTimeScale() const {
     std::scoped_lock lock{object_mutex};
 
-    return duration_cast<DoubleSecs>(previous_frame_length).count() / FRAME_LENGTH;
+    return duration_cast<DoubleSecs>(previous_frame_length).count() * vblank_rate_multiplier.load() /
+           FRAME_LENGTH;
 }
 
 double PerfStats::GetStableFrameTimeScale() const {
@@ -216,7 +218,7 @@ double PerfStats::GetStableFrameTimeScale() const {
         (duration_cast<DoubleSecs>(previous_frame_length).count() +
          duration_cast<DoubleSecs>(previous_previous_frame_length).count()) /
         2;
-    return stable_previous_frame_length / FRAME_LENGTH;
+    return stable_previous_frame_length * vblank_rate_multiplier.load() / FRAME_LENGTH;
 }
 
 void FrameLimiter::WaitForFrameAdvance() {

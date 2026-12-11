@@ -43,8 +43,9 @@ vk::MemoryPropertyFlags MakePropertyFlags(BufferType type) {
         return vk::MemoryPropertyFlagBits::eHostVisible |
                vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached;
     case BufferType::Stream:
-        return vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
-               vk::MemoryPropertyFlagBits::eHostCoherent;
+        // Local change: no eDeviceLocal (same as "Patch Azahar Stream Buffer.ps1", flag 7 -> 6),
+        // so stream buffers allocate on GPUs without Resizable BAR.
+        return vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
     default:
         UNREACHABLE_MSG("Unknown buffer type {}", type);
         return vk::MemoryPropertyFlagBits::eHostVisible;

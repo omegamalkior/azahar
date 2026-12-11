@@ -5,9 +5,22 @@
 #include "common/archives.h"
 #include "common/hacks/hack_manager.h"
 #include "common/microprofile.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/frontend/emu_window.h"
+#include "core/frontend/framebuffer_layout.h"
+#include <algorithm>
+#include <array>
+#include <fmt/ranges.h>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/process.h"
 #include "core/hle/service/gsp/gsp_gpu.h"
+#include "core/memory.h"
+#include "core/perf_stats.h"
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/loader/loader.h"
 #include "video_core/debug_utils/debug_utils.h"
@@ -99,7 +112,10 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
     impl->pica.BindRasterizer(impl->rasterizer);
 }
 
-GPU::~GPU() = default;
+GPU::~GPU() {
+    // Local change (OoT3D 120 Hz mode): never carry the doubled rate over to another title.
+    Core::PerfStats::vblank_rate_multiplier.store(1);
+}
 
 constexpr Result ResultInvalidGpuBuffer(ErrorDescription::InvalidAddress, ErrorModule::GX,
                                         ErrorSummary::InvalidArgument,
@@ -352,6 +368,33 @@ void GPU::SetColorFill(const Pica::ColorFill& fill) {
     impl->pica.regs_lcd.color_fill_bottom = fill;
 }
 
+// Local change (2026-12-11): an access to an unknown GPU address used to be UNREACHABLE (kills
+// Azahar). Log it with the guest registers of the running core and carry on (reads return 0).
+// With the JIT the PC is the start of the current block and other registers may be stale; for
+// exact values run with the interpreter (use_cpu_jit = false).
+static void LogUnknownGpuAccess(Core::System& system, const char* what, VAddr addr, u32 data) {
+    static u32 count = 0;
+    ++count;
+    if (count > 32 && (count % 4096) != 0) {
+        return;
+    }
+    u32 pc = 0, lr = 0, sp = 0;
+    std::array<u32, 13> r{};
+    if (system.IsPoweredOn()) {
+        auto& core = system.GetRunningCore();
+        pc = core.GetPC();
+        lr = core.GetReg(14);
+        sp = core.GetReg(13);
+        for (int i = 0; i < 13; i++) {
+            r[i] = core.GetReg(i);
+        }
+    }
+    LOG_CRITICAL(HW_GPU,
+                 "{} unknown GPU address {:#010X} (data {:#010X}) PC={:#010X} LR={:#010X} "
+                 "SP={:#010X} r0-r12={:08X} (#{}, ignored)",
+                 what, addr, data, pc, lr, sp, fmt::join(r, " "), count);
+}
+
 u32 GPU::ReadReg(VAddr addr) {
     switch (addr & 0xFFFFF000) {
     case VADDR_LCD: {
@@ -370,7 +413,8 @@ u32 GPU::ReadReg(VAddr addr) {
         return impl->pica.regs.reg_array[index];
     }
     default:
-        UNREACHABLE_MSG("Read from unknown GPU address {:#08X}", addr);
+        LogUnknownGpuAccess(impl->system, "Read from", addr, 0);
+        return 0;
     }
 }
 
@@ -416,7 +460,8 @@ void GPU::WriteReg(VAddr addr, u32 data) {
         break;
     }
     default:
-        UNREACHABLE_MSG("Write to unknown GPU address {:#08X}", addr);
+        LogUnknownGpuAccess(impl->system, "Write to", addr, data);
+        break;
     }
 }
 
@@ -569,6 +614,169 @@ void GPU::MemoryTransfer() {
     impl->signal_interrupt(Service::GSP::InterruptId::PPF, delay);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Local change (OoT3D native-FPS mod, 2026-11-26): real 120 Hz VBlank mode.
+// VBlank fires every FRAME_TICKS / 2 only while ALL of these hold; otherwise stock behaviour:
+//   1. a process with title ID 0004000000033500 (OoT3D USA) exists,
+//   2. the options mod is loaded ("data:/modopts.dat" at 0x6113A4),
+//   3. the mod's switch byte at 0x61243B (settings 0x612404 + 0x37) is 4,
+//   4. the game code asks for it: u32 'F120' at 0x630FF8 (act60 run-time state page).
+// While active, Azahar writes u32 'A120' to 0x630FFC on every VBlank, so the game can tell that
+// this emulator really delivers 120 VBlanks per second. It writes 0 there once when it leaves.
+// Nothing is interpolated or generated: each VBlank presents what the game rendered.
+namespace {
+constexpr u64 OOT3D_USA_TITLE_ID = 0x0004000000033500ULL;
+constexpr VAddr OOT3D_MOD_SIG_ADDR = 0x006113A4;
+constexpr char OOT3D_MOD_SIG[] = "data:/modopts.dat";
+constexpr VAddr OOT3D_SWITCH_ADDR = 0x0061243B;
+constexpr u8 OOT3D_SWITCH_120 = 4;
+constexpr VAddr OOT3D_REQ_ADDR = 0x00630FF8;
+constexpr u32 OOT3D_REQ_MAGIC = 0x30323146; // "F120"
+constexpr VAddr OOT3D_ACK_ADDR = 0x00630FFC;
+constexpr u32 OOT3D_ACK_MAGIC = 0x30323141; // "A120"
+constexpr u32 OOT3D_120HZ_CPU_PERCENT = 200; // emulated CPU clock while the 120 Hz mode is active
+
+bool UpdateOoT3D120HzMode(Core::System& system, Memory::MemorySystem& memory, bool was_active) {
+    const Kernel::Process* app = nullptr;
+    for (const auto& process : system.Kernel().GetProcessList()) {
+        if (process && process->codeset && process->codeset->program_id == OOT3D_USA_TITLE_ID) {
+            app = process.get();
+            break;
+        }
+    }
+    if (!app) {
+        return false;
+    }
+
+    bool active = false;
+    if (memory.IsValidVirtualAddress(*app, OOT3D_SWITCH_ADDR) &&
+        memory.IsValidVirtualAddress(*app, OOT3D_ACK_ADDR + 3) &&
+        memory.IsValidVirtualAddress(*app, OOT3D_MOD_SIG_ADDR + sizeof(OOT3D_MOD_SIG) - 1)) {
+        u8 switch_byte = 0;
+        u32 request = 0;
+        char sig[sizeof(OOT3D_MOD_SIG)]{};
+        memory.ReadBlock(*app, OOT3D_SWITCH_ADDR, &switch_byte, sizeof(switch_byte));
+        memory.ReadBlock(*app, OOT3D_REQ_ADDR, &request, sizeof(request));
+        memory.ReadBlock(*app, OOT3D_MOD_SIG_ADDR, sig, sizeof(sig));
+        active = switch_byte == OOT3D_SWITCH_120 && request == OOT3D_REQ_MAGIC &&
+                 std::memcmp(sig, OOT3D_MOD_SIG, sizeof(sig)) == 0;
+
+        if (active) {
+            memory.WriteBlock(*app, OOT3D_ACK_ADDR, &OOT3D_ACK_MAGIC, sizeof(OOT3D_ACK_MAGIC));
+        } else if (was_active) {
+            const u32 zero = 0;
+            memory.WriteBlock(*app, OOT3D_ACK_ADDR, &zero, sizeof(zero));
+        }
+    }
+    return active;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local change (2026-11-26): built-in version of the "OoT3D-AspectAuto" helper.
+// The OoT3D options mod has an "Aspect Ratio" setting (a width/height pair in the game's memory)
+// but a 3DS game cannot see the host window. On every VBlank this looks at the shape the top
+// screen is drawn at and keeps the mod's pair on the closest preset. Because it runs every
+// VBlank, the setting also comes back at once after a save state is loaded.
+// Only acts when an OoT3D process (JPN/USA/EUR) with the mod's signature string is running.
+struct OoT3DAspectLayout {
+    u64 title_id;
+    VAddr sig_addr;
+    VAddr var_addr;
+};
+constexpr OoT3DAspectLayout OOT3D_ASPECT_LAYOUTS[] = {
+    {0x0004000000033500ULL, 0x006113A4, 0x006125B8}, // USA
+    {0x0004000000033600ULL, 0x006113A4, 0x006125B8}, // EUR
+    {0x0004000000033400ULL, 0x006113A0, 0x006125B4}, // JPN
+};
+struct OoT3DAspectPreset {
+    double ratio;
+    u16 w;
+    u16 h;
+    const char* name;
+};
+constexpr OoT3DAspectPreset OOT3D_ASPECT_PRESETS[] = {
+    {4.0 / 3.0, 1440, 1080, "4:3"},       {3.0 / 2.0, 2160, 1440, "3:2"},
+    {16.0 / 10.0, 1920, 1200, "16:10"},   {5.0 / 3.0, 400, 240, "5:3"},
+    {16.0 / 9.0, 1920, 1080, "16:9"},     {18.0 / 9.0, 2160, 1080, "18:9"},
+    {19.5 / 9.0, 2340, 1080, "19.5:9"},   {2560.0 / 1080.0, 2560, 1080, "21:9"},
+    {32.0 / 9.0, 3840, 1080, "32:9"},
+};
+
+void UpdateOoT3DAspect(Core::System& system, Memory::MemorySystem& memory,
+                       const Layout::FramebufferLayout& layout) {
+    // Local change (2026-12-05): switchable (Graphics > Enhancements, also per game). When off,
+    // the pair is left as the game / the mod's own menu set it.
+    if (!Settings::values.oot3d_aspect_auto.GetValue()) {
+        return;
+    }
+    // Shape of the area the top screen is stretched to (the whole window if that is unknown).
+    u32 w = layout.width;
+    u32 h = layout.height;
+    if (layout.top_screen_enabled && layout.is_rotated && layout.top_screen.GetWidth() >= 160 &&
+        layout.top_screen.GetHeight() >= 96) {
+        w = layout.top_screen.GetWidth();
+        h = layout.top_screen.GetHeight();
+    }
+    if (w < 160 || h < 96) {
+        return; // minimized or not laid out yet
+    }
+
+    const Kernel::Process* app = nullptr;
+    const OoT3DAspectLayout* found = nullptr;
+    for (const auto& process : system.Kernel().GetProcessList()) {
+        if (!process || !process->codeset) {
+            continue;
+        }
+        for (const auto& l : OOT3D_ASPECT_LAYOUTS) {
+            if (process->codeset->program_id == l.title_id) {
+                app = process.get();
+                found = &l;
+                break;
+            }
+        }
+        if (app) {
+            break;
+        }
+    }
+    if (!app) {
+        return;
+    }
+    char sig[sizeof(OOT3D_MOD_SIG)]{};
+    if (!memory.IsValidVirtualAddress(*app, found->sig_addr + sizeof(sig) - 1) ||
+        !memory.IsValidVirtualAddress(*app, found->var_addr + 3)) {
+        return;
+    }
+    memory.ReadBlock(*app, found->sig_addr, sig, sizeof(sig));
+    if (std::memcmp(sig, OOT3D_MOD_SIG, sizeof(sig)) != 0) {
+        return; // the options mod is not loaded (yet)
+    }
+
+    const double ratio = static_cast<double>(w) / static_cast<double>(h);
+    const OoT3DAspectPreset* best = nullptr;
+    double best_diff = 1e9;
+    for (const auto& preset : OOT3D_ASPECT_PRESETS) {
+        const double diff = std::abs(std::log(ratio / preset.ratio));
+        if (diff < best_diff) {
+            best_diff = diff;
+            best = &preset;
+        }
+    }
+    u16 current[2]{};
+    memory.ReadBlock(*app, found->var_addr, current, sizeof(current));
+    // As the helper did: only overwrite something that looks like the setting (unset, or a sane
+    // width/height), so a wrong address can never scribble over unrelated data.
+    const bool sane = (current[0] == 0 && current[1] == 0) ||
+                      (current[0] >= 320 && current[0] <= 5000 && current[1] >= 240 &&
+                       current[1] <= 5000);
+    if (sane && (current[0] != best->w || current[1] != best->h)) {
+        const u16 wanted[2]{best->w, best->h};
+        memory.WriteBlock(*app, found->var_addr, wanted, sizeof(wanted));
+        LOG_INFO(HW_GPU, "OoT3D aspect: top screen {}x{} is {} -> mod set to {}x{} (was {}x{})", w,
+                 h, best->name, best->w, best->h, current[0], current[1]);
+    }
+}
+} // Anonymous namespace
+
 void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
     // Signal to GSP that GPU interrupt has occurred
     impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
@@ -577,8 +785,38 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
     // Present renderered frame.
     impl->renderer->SwapBuffers();
 
+    // OoT3D aspect auto-detect (see above). Does nothing for other titles.
+    UpdateOoT3DAspect(impl->system, impl->memory, impl->renderer->GetRenderWindow().GetFramebufferLayout());
+
+    // OoT3D 120 Hz mode (see above). For every other title this is always false.
+    const bool was_120hz = Core::PerfStats::vblank_rate_multiplier.load() == 2;
+    const bool is_120hz = UpdateOoT3D120HzMode(impl->system, impl->memory, was_120hz);
+    if (is_120hz != was_120hz) {
+        Core::PerfStats::vblank_rate_multiplier.store(is_120hz ? 2 : 1);
+        LOG_INFO(HW_GPU, "OoT3D 120 Hz VBlank mode {}", is_120hz ? "ON" : "OFF");
+    }
+
+    // Local change (2026-11-30): CPU boost for the 120 Hz mode. The game's whole update + draw does not always fit
+    // into 1/120 s at the stock emulated CPU speed (heavy views fall to 60 pictures at half game speed). While the
+    // 120 Hz mode is active the emulated CPU clock is at least OOT3D_120HZ_CPU_PERCENT. It is re-applied on every
+    // VBlank because applying settings or loading a state resets the scale; the user's own setting comes back as
+    // soon as the mode ends. Other titles and the 30 / 60 modes never get here. Env AZAHAR_OOT3D_120_CPU overrides
+    // the percentage (100 = no boost) for tests.
+    if (is_120hz) {
+        static const u32 boost = [] {
+            const char* e = std::getenv("AZAHAR_OOT3D_120_CPU");
+            const int v = e ? std::atoi(e) : 0;
+            return v >= 5 && v <= 400 ? static_cast<u32>(v) : OOT3D_120HZ_CPU_PERCENT;
+        }();
+        impl->timing.UpdateClockSpeed(
+            std::max<u32>(Settings::values.cpu_clock_percentage.GetValue(), boost));
+    } else if (was_120hz) {
+        impl->timing.UpdateClockSpeed(Settings::values.cpu_clock_percentage.GetValue());
+    }
+
     // Reschedule recurrent event
-    impl->timing.ScheduleEvent(FRAME_TICKS - cycles_late, impl->vblank_event);
+    impl->timing.ScheduleEvent((is_120hz ? FRAME_TICKS / 2 : FRAME_TICKS) - cycles_late,
+                               impl->vblank_event);
 }
 
 void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {

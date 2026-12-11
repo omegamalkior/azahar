@@ -80,6 +80,7 @@ namespace Core {
 class ARM_Interface;
 class ExclusiveMonitor;
 class Timing;
+class Rewind;
 
 /// Points of the emulation thread where registered work runs.
 enum class WorkPoint : u32 {
@@ -426,6 +427,23 @@ public:
 
     bool LoadStateBuffer(std::vector<u8> buffer);
 
+    // Local change (2026-12-11): rewind (core/rewind.cpp).
+    /// Serializes the system into `out` without compression or header (rewind snapshots).
+    void SerializeRaw(std::vector<u8>& out) const;
+    /// Loads a state written by SerializeRaw.
+    void DeserializeRaw(const u8* data, std::size_t size);
+    /// Set by the frontend while the Rewind hotkey is held.
+    void SetRewindHeld(bool held) {
+        rewind_held = held;
+    }
+    /// True while a rewind snapshot is serialized: skips the rasterizer flush of a save.
+    bool rewind_serializing = false;
+    /// True while a rewind snapshot is loaded: keeps the custom texture index.
+    bool rewind_loading = false;
+    /// ms per section of the last rewind snapshot: 0 head, 1 timing+cpu, 2 services, 3 archives,
+    /// 4 dsp, 5 memory, 6 kernel, 7 gpu
+    double rewind_section_ms[8]{};
+
     /// Applies any changes to settings to this core instance.
     void ApplySettings();
 
@@ -576,6 +594,8 @@ private:
     Common::Event pending_work_event;
 
     std::atomic_bool is_powered_on{};
+    std::atomic_bool rewind_held{false};
+    std::unique_ptr<Rewind> rewind;
 
     SaveStateStatus save_state_status = SaveStateStatus::NONE;
     SaveStateStatus save_state_request_status = SaveStateStatus::NONE;

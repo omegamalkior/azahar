@@ -7,6 +7,7 @@
 #include <array>
 #include <vector>
 #include <boost/serialization/array.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include <boost/serialization/deque.hpp>
 #include <boost/serialization/priority_queue.hpp>
 #include <boost/serialization/vector.hpp>
@@ -17,6 +18,11 @@
 #include "audio_core/hle/filter.h"
 #include "audio_core/interpolate.h"
 #include "common/common_types.h"
+
+namespace Core::RewindMem {
+/// Local change (2026-12-11): set while a rewind snapshot is (de)serialized (core/rewind.cpp).
+extern bool compact_archive;
+} // namespace Core::RewindMem
 
 namespace Memory {
 class MemorySystem;
@@ -187,7 +193,26 @@ private:
             ar & current_buffer_mono_or_stereo;
             ar & current_buffer_format;
             ar & current_buffer_is_looping;
-            ar & current_buffer;
+            if (Core::RewindMem::compact_archive) {
+                // Local change: bulk copy of the decoded samples (one call per sample is slow).
+                u64 n = current_buffer.size();
+                ar & n;
+                std::vector<std::array<s16, 2>> tmp;
+                if constexpr (Archive::is_saving::value) {
+                    tmp.assign(current_buffer.begin(), current_buffer.end());
+                } else {
+                    tmp.resize(n);
+                }
+                if (n) {
+                    ar& boost::serialization::make_binary_object(tmp.data(),
+                                                                 n * sizeof(tmp[0]));
+                }
+                if constexpr (Archive::is_loading::value) {
+                    current_buffer.assign(tmp.begin(), tmp.end());
+                }
+            } else {
+                ar & current_buffer;
+            }
             ar & buffer_update;
             ar & current_buffer_id;
             ar & adpcm_coeffs;

@@ -513,6 +513,12 @@ struct Values {
     // Core
     Setting<bool> use_cpu_jit{true, Keys::use_cpu_jit};
     Setting<bool> use_fastinterp{true, Keys::use_fastinterp};
+    // Local change (2026-12-11): rewind (hold the "Rewind" hotkey). In-memory snapshots every
+    // rewind_interval_ms, kept up to rewind_max_seconds or rewind_memory_mb (compressed).
+    Setting<bool> rewind_enabled{true, Keys::rewind_enabled};
+    Setting<u32> rewind_interval_ms{1000, Keys::rewind_interval_ms};
+    Setting<u32> rewind_memory_mb{1024, Keys::rewind_memory_mb};
+    Setting<u32> rewind_max_seconds{60, Keys::rewind_max_seconds};
     SwitchableSetting<s32, true> cpu_clock_percentage{100, 5, 400, Keys::cpu_clock_percentage};
     SwitchableSetting<bool> is_new_3ds{true, Keys::is_new_3ds};
     SwitchableSetting<bool> lle_applets{true, Keys::lle_applets};
@@ -675,6 +681,10 @@ struct Values {
     SwitchableSetting<bool> preload_textures{false, Keys::preload_textures};
     SwitchableSetting<bool> async_custom_loading{true, Keys::async_custom_loading};
     SwitchableSetting<bool> disable_right_eye_render{false, Keys::disable_right_eye_render};
+    // Local change (2026-12-05): OoT3D options mod only. When on, the mod's "Aspect Ratio" setting
+    // is kept on the preset closest to the shape the top screen is drawn at
+    // (video_core/gpu.cpp, UpdateOoT3DAspect). Per-game capable; default on.
+    SwitchableSetting<bool> oot3d_aspect_auto{true, Keys::oot3d_aspect_auto};
 
     // Audio
     bool audio_muted;

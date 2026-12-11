@@ -212,6 +212,16 @@
           </widget>
       </item>
       <item>
+       <widget class="QCheckBox" name="oot3d_aspect_auto">
+        <property name="text">
+         <string>OoT3D mod: match Aspect Ratio to the window</string>
+        </property>
+        <property name="toolTip">
+         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;OoT3D mod: match Aspect Ratio to the window&lt;/p&gt;&lt;p&gt;Only for Ocarina of Time 3D with the options mod. Keeps the mod's Aspect Ratio setting on the preset closest to the shape of the window (or fullscreen display) the top screen is drawn in, also after a save state is loaded. Turn off to choose the aspect ratio in the mod's own menu.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+        </property>
+       </widget>
+      </item>
+      <item>
        <widget class="QCheckBox" name="toggle_linear_filter">
         <property name="text">
          <string>Enable Linear Filtering</string>

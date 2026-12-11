@@ -18,6 +18,10 @@
 #include "core/savestate.h"
 #include "network/network.h"
 
+#ifdef HAVE_LIBRETRO
+extern bool harness_allow_state_rev;
+#endif
+
 namespace Core {
 
 #pragma pack(push, 1)
@@ -300,7 +304,12 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
         return false;
     }
     std::string revision = fmt::format("{:02x}", fmt::join(header.revision, ""));
+#ifdef HAVE_LIBRETRO
+    // OoT3D harness (2026-11-29): the headless test host may load states of an older revision
+    if (revision != Common::g_scm_rev && !harness_allow_state_rev) {
+#else
     if (revision != Common::g_scm_rev) {
+#endif
         LOG_ERROR(Core,
                   "Save state file created from a different revision (core: {}, savestate: {})",
                   Common::g_scm_rev, revision);
@@ -320,6 +329,52 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
     ia&* this;
 
     return true;
+}
+
+namespace {
+// Local change (2026-12-11): uncompressed in-memory (de)serialization for rewind.
+class VectorOutBuf : public std::streambuf {
+public:
+    explicit VectorOutBuf(std::vector<u8>& v_) : v{v_} {}
+
+protected:
+    std::streamsize xsputn(const char* s, std::streamsize n) override {
+        v.insert(v.end(), reinterpret_cast<const u8*>(s), reinterpret_cast<const u8*>(s) + n);
+        return n;
+    }
+    int_type overflow(int_type c) override {
+        if (!traits_type::eq_int_type(c, traits_type::eof())) {
+            v.push_back(static_cast<u8>(c));
+        }
+        return traits_type::not_eof(c);
+    }
+
+private:
+    std::vector<u8>& v;
+};
+
+class MemInBuf : public std::streambuf {
+public:
+    MemInBuf(const u8* p, std::size_t n) {
+        char* b = const_cast<char*>(reinterpret_cast<const char*>(p));
+        setg(b, b, b + n);
+    }
+};
+} // namespace
+
+void System::SerializeRaw(std::vector<u8>& out) const {
+    out.clear();
+    VectorOutBuf buf{out};
+    std::ostream os{&buf};
+    oarchive oa{os};
+    oa&* this;
+}
+
+void System::DeserializeRaw(const u8* data, std::size_t size) {
+    MemInBuf buf{data, size};
+    std::istream is{&buf};
+    iarchive ia{is};
+    ia&* this;
 }
 
 } // namespace Core

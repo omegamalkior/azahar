@@ -487,6 +487,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     perf_stats.cpp
     perf_stats.h
     precompiled_headers.h
+    rewind.cpp
+    rewind.h
     savestate.cpp
     savestate.h
     system_titles.cpp

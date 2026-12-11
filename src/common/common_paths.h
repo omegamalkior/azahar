@@ -18,7 +18,9 @@
 #endif
 
 // The user data dir
-#define USERDATA_DIR "user"
+// Local change: this PC keeps the portable data folder as "AppData" next to azahar.exe
+// (same as the binary patch "Make Azahar Portable.ps1" applies to the official build).
+#define USERDATA_DIR "AppData"
 #ifdef USER_DIR
 #define EMU_DATA_DIR USER_DIR
 #else

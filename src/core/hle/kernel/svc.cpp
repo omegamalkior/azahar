@@ -46,6 +46,11 @@
 #include "core/hle/result.h"
 #include "core/hle/service/plgldr/plgldr.h"
 
+#ifdef HAVE_LIBRETRO
+extern bool harness_prof_on;
+void harness_prof_svc(u32 id, u32 cycles);
+#endif
+
 namespace Kernel {
 
 enum ControlMemoryOperation {
@@ -2451,6 +2456,9 @@ void SVC::CallSVC(u32 immediate) {
     if (info) {
         if (info->func) {
             system.GetRunningCore().GetTimer().AddTicks(info->cycles);
+#ifdef HAVE_LIBRETRO
+            if (harness_prof_on) harness_prof_svc(info->id, info->cycles);
+#endif
             (this->*(info->func))();
         } else {
             LOG_ERROR(Kernel_SVC, "unimplemented SVC function {:02X} {}(..)", info->id, info->name);

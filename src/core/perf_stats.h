@@ -130,6 +130,10 @@ public:
     /// Boolean representing whether game_frames has been updated since last time it was presented
     static bool game_frames_updated;
 
+    /// Local change (OoT3D 120 Hz mode): VBlanks per stock VBlank period, 1 (stock) or 2.
+    /// Set by GPU::VBlankCallback; keeps the frame-time scale correct at the doubled rate.
+    static std::atomic<u32> vblank_rate_multiplier;
+
 private:
     mutable std::mutex object_mutex;
 

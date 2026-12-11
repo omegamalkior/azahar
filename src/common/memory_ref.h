@@ -127,6 +127,14 @@ public:
         return *this;
     }
 
+    // Local change (2026-12-11): used by the compact page table form of rewind snapshots.
+    const std::shared_ptr<BackingMem>& GetBackingMem() const {
+        return backing_mem;
+    }
+    u64 GetOffset() const {
+        return offset;
+    }
+
     MemoryRef operator+(u32 offset_by) const {
         ASSERT(offset_by < csize);
         return MemoryRef(backing_mem, offset + offset_by);

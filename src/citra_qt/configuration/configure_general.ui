@@ -91,6 +91,60 @@
           </property>
          </widget>
         </item>
+        <item>
+         <widget class="QCheckBox" name="toggle_rewind">
+          <property name="text">
+           <string>Enable rewind (hold the Rewind hotkey, F9 by default)</string>
+          </property>
+          <property name="toolTip">
+           <string>Keeps in-memory snapshots of the last seconds of play. Hold the Rewind hotkey to step back through them; release it to resume.</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QWidget" name="rewind_memory_layout" native="true">
+          <layout class="QHBoxLayout" name="rewind_memory_layout_inner">
+           <property name="leftMargin">
+            <number>0</number>
+           </property>
+           <property name="topMargin">
+            <number>0</number>
+           </property>
+           <property name="rightMargin">
+            <number>0</number>
+           </property>
+           <property name="bottomMargin">
+            <number>0</number>
+           </property>
+           <item>
+            <widget class="QLabel" name="label_rewind_memory">
+             <property name="text">
+              <string>Rewind memory limit</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QSpinBox" name="rewind_memory_mb">
+             <property name="suffix">
+              <string> MB</string>
+             </property>
+             <property name="minimum">
+              <number>64</number>
+             </property>
+             <property name="maximum">
+              <number>16384</number>
+             </property>
+             <property name="singleStep">
+              <number>128</number>
+             </property>
+             <property name="toolTip">
+              <string>Most memory the rewind snapshots may use (compressed), plus about 270 MB of working memory. Older snapshots are dropped first. History is also capped at 60 seconds.</string>
+             </property>
+            </widget>
+           </item>
+          </layout>
+         </widget>
+        </item>
        </layout>
       </widget>
      </item>

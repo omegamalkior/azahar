@@ -91,10 +91,11 @@ const std::vector<UISettings::Shortcut> QtConfig::default_hotkeys{ {
      {QStringLiteral("Quick Save"),               QStringLiteral("Main Window"), {QStringLiteral(""),       QStringLiteral(""), Qt::ApplicationShortcut}},
      {QStringLiteral("Remove Amiibo"),            QStringLiteral("Main Window"), {QStringLiteral("F3"),     QStringLiteral(""), Qt::ApplicationShortcut}},
      {QStringLiteral("Restart Emulation"),        QStringLiteral("Main Window"), {QStringLiteral("F6"),     QStringLiteral(""), Qt::ApplicationShortcut}},
+     {QStringLiteral("Rewind"),                   QStringLiteral("Main Window"), {QStringLiteral("F9"),     QStringLiteral(""), Qt::ApplicationShortcut}},
      {QStringLiteral("Rotate Screens Upright"),   QStringLiteral("Main Window"), {QStringLiteral("F8"),     QStringLiteral(""), Qt::ApplicationShortcut}},
      {QStringLiteral("Save to Oldest Non-Quicksave Slot"),  QStringLiteral("Main Window"), {QStringLiteral("Ctrl+C"), QStringLiteral(""), Qt::ApplicationShortcut}},
      {QStringLiteral("Stop Emulation"),           QStringLiteral("Main Window"), {QStringLiteral("F5"),     QStringLiteral(""), Qt::ApplicationShortcut}},
-     {QStringLiteral("Swap Screens"),             QStringLiteral("Main Window"), {QStringLiteral("F9"),     QStringLiteral(""), Qt::ApplicationShortcut}},
+     {QStringLiteral("Swap Screens"),             QStringLiteral("Main Window"), {QStringLiteral(""),       QStringLiteral(""), Qt::ApplicationShortcut}},
      {QStringLiteral("Toggle 3D"),                QStringLiteral("Main Window"), {QStringLiteral("Ctrl+3"), QStringLiteral(""), Qt::ApplicationShortcut}},
      {QStringLiteral("Toggle Custom Textures"),   QStringLiteral("Main Window"), {QStringLiteral("F7"),     QStringLiteral(""), Qt::ApplicationShortcut}},
      {QStringLiteral("Toggle Filter Bar"),        QStringLiteral("Main Window"), {QStringLiteral("Ctrl+F"), QStringLiteral(""), Qt::ApplicationShortcut}},
@@ -495,6 +496,10 @@ void QtConfig::ReadCoreValues() {
     if (global) {
         ReadBasicSetting(Settings::values.use_cpu_jit);
         ReadBasicSetting(Settings::values.use_fastinterp);
+        ReadBasicSetting(Settings::values.rewind_enabled);
+        ReadBasicSetting(Settings::values.rewind_interval_ms);
+        ReadBasicSetting(Settings::values.rewind_memory_mb);
+        ReadBasicSetting(Settings::values.rewind_max_seconds);
         ReadBasicSetting(Settings::values.delay_start_for_lle_modules);
     }
 
@@ -748,6 +753,7 @@ void QtConfig::ReadRendererValues() {
 
     ReadGlobalSetting(Settings::values.delay_game_render_thread_us);
     ReadGlobalSetting(Settings::values.disable_right_eye_render);
+    ReadGlobalSetting(Settings::values.oot3d_aspect_auto); // local change: OoT3D aspect auto
 
     ReadGlobalSetting(Settings::values.simulate_3ds_gpu_timings);
 
@@ -1101,6 +1107,10 @@ void QtConfig::SaveCoreValues() {
     if (global) {
         WriteBasicSetting(Settings::values.use_cpu_jit);
         WriteBasicSetting(Settings::values.use_fastinterp);
+        WriteBasicSetting(Settings::values.rewind_enabled);
+        WriteBasicSetting(Settings::values.rewind_interval_ms);
+        WriteBasicSetting(Settings::values.rewind_memory_mb);
+        WriteBasicSetting(Settings::values.rewind_max_seconds);
         WriteBasicSetting(Settings::values.delay_start_for_lle_modules);
     }
 
@@ -1309,6 +1319,7 @@ void QtConfig::SaveRendererValues() {
 
     WriteGlobalSetting(Settings::values.delay_game_render_thread_us);
     WriteGlobalSetting(Settings::values.disable_right_eye_render);
+    WriteGlobalSetting(Settings::values.oot3d_aspect_auto); // local change: OoT3D aspect auto
 
     WriteGlobalSetting(Settings::values.simulate_3ds_gpu_timings);
 

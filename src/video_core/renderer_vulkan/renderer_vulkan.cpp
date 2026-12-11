@@ -2,6 +2,8 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <array>
+#include <cstring>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/memory_detect.h"
@@ -9,6 +11,7 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
+#include "core/perf_stats.h"
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
@@ -140,6 +143,7 @@ RendererVulkan::~RendererVulkan() {
     scheduler.Finish();
     main_present_window.WaitPresent();
     device.waitIdle();
+    RewindFreeAll();
 
     device.destroyShaderModule(present_vertex_shader);
     for (u32 i = 0; i < PRESENT_PIPELINES; i++) {
@@ -1146,6 +1150,7 @@ void RendererVulkan::SwapBuffers() {
     const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
     PrepareRendertarget();
     RenderScreenshot();
+    RewindCapture();
     isSecondaryWindow = false;
     RenderToWindow(main_present_window, layout, false);
 #ifndef ANDROID
@@ -1182,6 +1187,321 @@ void RendererVulkan::SwapBuffers() {
     system.perf_stats->EndSwap();
     rasterizer.TickFrame();
     EndFrame();
+}
+
+// ---- Local change (2026-12-11): rewind video ----
+
+void RendererVulkan::RewindMakeBuffer(RewindBuffer& buf, u32 size, bool upload) {
+    if (buf.buffer && buf.size >= size) {
+        return;
+    }
+    if (buf.buffer) {
+        vmaDestroyBuffer(instance.GetAllocator(), buf.buffer, buf.allocation);
+        buf = {};
+    }
+    const vk::BufferCreateInfo info = {
+        .size = size,
+        .usage = upload ? vk::BufferUsageFlagBits::eTransferSrc
+                        : vk::BufferUsageFlagBits::eTransferDst,
+    };
+    const VmaAllocationCreateInfo alloc_create_info = {
+        .flags = static_cast<VmaAllocationCreateFlags>(
+            VMA_ALLOCATION_CREATE_MAPPED_BIT |
+            (upload ? VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
+                    : VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT)),
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        .requiredFlags = 0,
+        .preferredFlags = 0,
+        .pool = VK_NULL_HANDLE,
+        .pUserData = nullptr,
+    };
+    VkBuffer unsafe_buffer{};
+    VmaAllocationInfo alloc_info{};
+    const VkBufferCreateInfo unsafe_info = static_cast<VkBufferCreateInfo>(info);
+    if (vmaCreateBuffer(instance.GetAllocator(), &unsafe_info, &alloc_create_info, &unsafe_buffer,
+                        &buf.allocation, &alloc_info) != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "Rewind: cannot allocate a {} byte buffer", size);
+        buf = {};
+        return;
+    }
+    buf.buffer = vk::Buffer{unsafe_buffer};
+    buf.mapped = static_cast<u8*>(alloc_info.pMappedData);
+    buf.size = size;
+}
+
+void RendererVulkan::RewindFreeSlot(RewindSlot& slot) {
+    const vk::Device device = instance.GetDevice();
+    if (slot.staging.buffer) {
+        vmaDestroyBuffer(instance.GetAllocator(), slot.staging.buffer, slot.staging.allocation);
+    }
+    if (slot.frame.framebuffer) {
+        device.destroyFramebuffer(slot.frame.framebuffer);
+    }
+    if (slot.frame.image_view) {
+        device.destroyImageView(slot.frame.image_view);
+    }
+    if (slot.frame.image) {
+        vmaDestroyImage(instance.GetAllocator(), slot.frame.image, slot.frame.allocation);
+    }
+    slot = {};
+}
+
+void RendererVulkan::RewindFreeAll() {
+    for (auto& slot : rewind_slots) {
+        RewindFreeSlot(slot);
+    }
+    if (rewind_upload.buffer) {
+        vmaDestroyBuffer(instance.GetAllocator(), rewind_upload.buffer, rewind_upload.allocation);
+        rewind_upload = {};
+    }
+    if (rewind_image) {
+        vmaDestroyImage(instance.GetAllocator(), rewind_image, rewind_image_alloc);
+        rewind_image = nullptr;
+    }
+}
+
+void RendererVulkan::SetRewindCapture(RewindFrameSink sink, u32 max_height, u32 every) {
+    rewind_sink = std::move(sink);
+    rewind_max_height = std::max<u32>(120, max_height);
+    rewind_every = std::max<u32>(1, every);
+    if (!rewind_sink) {
+        for (auto& slot : rewind_slots) {
+            slot.pending = false;
+        }
+    }
+}
+
+void RendererVulkan::RewindCollect(RewindSlot& slot, bool wait) {
+    if (!slot.pending) {
+        return;
+    }
+    if (wait) {
+        scheduler.Wait(slot.tick);
+    } else {
+        scheduler.GetMasterSemaphore()->Refresh();
+        if (!scheduler.IsFree(slot.tick)) {
+            return;
+        }
+    }
+    slot.pending = false;
+    if (rewind_sink && slot.staging.mapped) {
+        rewind_sink(slot.staging.mapped, slot.width, slot.height);
+    }
+}
+
+void RendererVulkan::RewindCapture() {
+    if (!rewind_sink) {
+        return;
+    }
+    // Hand over finished captures, oldest first.
+    for (u32 i = 0; i < rewind_slots.size(); i++) {
+        auto& s = rewind_slots[(rewind_next + i) % rewind_slots.size()];
+        if (s.pending) {
+            RewindCollect(s, false);
+            if (s.pending) {
+                break;
+            }
+        }
+    }
+    if (!Core::PerfStats::game_frames_updated || (rewind_counter++ % rewind_every) != 0) {
+        return;
+    }
+    Layout::FramebufferLayout layout = render_window.GetFramebufferLayout();
+    if (layout.width < 16 || layout.height < 16) {
+        return;
+    }
+    // Same picture as the window, scaled down.
+    const float scale =
+        std::min(1.0f, static_cast<float>(rewind_max_height) / static_cast<float>(layout.height));
+    const auto sc = [scale](u32 v) { return static_cast<u32>(static_cast<float>(v) * scale + 0.5f); };
+    const auto scale_rect = [&](Common::Rectangle<u32>& r) {
+        r.left = sc(r.left);
+        r.top = sc(r.top);
+        r.right = sc(r.right);
+        r.bottom = sc(r.bottom);
+    };
+    layout.width = std::max<u32>(16, sc(layout.width) & ~1u);
+    layout.height = std::max<u32>(16, sc(layout.height) & ~1u);
+    scale_rect(layout.top_screen);
+    scale_rect(layout.bottom_screen);
+    scale_rect(layout.additional_screen);
+    const u32 width = layout.width;
+    const u32 height = layout.height;
+
+    auto& slot = rewind_slots[rewind_next];
+    rewind_next = (rewind_next + 1) % static_cast<u32>(rewind_slots.size());
+    RewindCollect(slot, true);
+    if (slot.width != width || slot.height != height) {
+        scheduler.Finish();
+        RewindFreeSlot(slot);
+        main_present_window.RecreateFrame(&slot.frame, width, height);
+        RewindMakeBuffer(slot.staging, width * height * 4, false);
+        slot.width = width;
+        slot.height = height;
+    }
+    if (!slot.staging.buffer) {
+        return;
+    }
+
+    DrawScreens(&slot.frame, layout, false);
+    scheduler.Record([width, height, source_image = slot.frame.image,
+                      buffer = slot.staging.buffer](vk::CommandBuffer cmdbuf) {
+        const vk::BufferImageCopy image_copy = {
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource =
+                {
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, 1},
+        };
+        static constexpr vk::MemoryBarrier before = {
+            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+        };
+        static constexpr vk::MemoryBarrier after = {
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eHostRead,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                               vk::PipelineStageFlagBits::eTransfer, {}, before, {}, {});
+        cmdbuf.copyImageToBuffer(source_image, vk::ImageLayout::eTransferSrcOptimal, buffer,
+                                 image_copy);
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eHost, {}, after, {}, {});
+    });
+    slot.tick = scheduler.CurrentTick();
+    slot.pending = true;
+}
+
+bool RendererVulkan::ShowRewindFrame(const u8* pixels, u32 width, u32 height) {
+    if (!pixels || width == 0 || height == 0) {
+        return false;
+    }
+    // The previous frame's upload must be done before its buffer is written again.
+    if (rewind_show_tick != 0) {
+        scheduler.Wait(rewind_show_tick);
+    }
+    if (!rewind_image || rewind_image_w != width || rewind_image_h != height) {
+        scheduler.Finish();
+        if (rewind_image) {
+            vmaDestroyImage(instance.GetAllocator(), rewind_image, rewind_image_alloc);
+            rewind_image = nullptr;
+        }
+        const vk::ImageCreateInfo image_info = {
+            .imageType = vk::ImageType::e2D,
+            .format = main_present_window.GetSurfaceFormat(),
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+        };
+        const VmaAllocationCreateInfo alloc_info = {
+            .flags = 0,
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            .requiredFlags = 0,
+            .preferredFlags = 0,
+            .pool = VK_NULL_HANDLE,
+            .pUserData = nullptr,
+        };
+        VkImage unsafe_image{};
+        const VkImageCreateInfo unsafe_info = static_cast<VkImageCreateInfo>(image_info);
+        if (vmaCreateImage(instance.GetAllocator(), &unsafe_info, &alloc_info, &unsafe_image,
+                           &rewind_image_alloc, nullptr) != VK_SUCCESS) {
+            LOG_ERROR(Render_Vulkan, "Rewind: cannot allocate the playback image");
+            return false;
+        }
+        rewind_image = vk::Image{unsafe_image};
+        rewind_image_w = width;
+        rewind_image_h = height;
+    }
+    RewindMakeBuffer(rewind_upload, width * height * 4, true);
+    if (!rewind_upload.buffer) {
+        return false;
+    }
+    std::memcpy(rewind_upload.mapped, pixels, std::size_t(width) * height * 4);
+
+    const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
+    Frame* frame = main_present_window.GetRenderFrame();
+    if (layout.width != frame->width || layout.height != frame->height) {
+        main_present_window.WaitPresent();
+        scheduler.Finish();
+        main_present_window.RecreateFrame(frame, layout.width, layout.height);
+    }
+
+    renderpass_cache.EndRendering();
+    scheduler.Record([width, height, src = rewind_image, buffer = rewind_upload.buffer,
+                      dst = frame->image, dst_w = frame->width,
+                      dst_h = frame->height](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange range = {
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+        const vk::ImageSubresourceLayers layers = {
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+        const auto barrier = [&](vk::Image image, vk::ImageLayout from, vk::ImageLayout to,
+                                 vk::AccessFlags src_access, vk::AccessFlags dst_access) {
+            const vk::ImageMemoryBarrier b = {
+                .srcAccessMask = src_access,
+                .dstAccessMask = dst_access,
+                .oldLayout = from,
+                .newLayout = to,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eAllCommands, {}, {}, {}, b);
+        };
+        using L = vk::ImageLayout;
+        using A = vk::AccessFlagBits;
+        barrier(src, L::eUndefined, L::eTransferDstOptimal, {}, A::eTransferWrite);
+        const vk::BufferImageCopy copy = {
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource = layers,
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, 1},
+        };
+        cmdbuf.copyBufferToImage(buffer, src, L::eTransferDstOptimal, copy);
+        barrier(src, L::eTransferDstOptimal, L::eTransferSrcOptimal, A::eTransferWrite,
+                A::eTransferRead);
+        barrier(dst, L::eUndefined, L::eTransferDstOptimal, {}, A::eTransferWrite);
+        const vk::ImageBlit blit = {
+            .srcSubresource = layers,
+            .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                     vk::Offset3D{static_cast<s32>(width),
+                                                  static_cast<s32>(height), 1}},
+            .dstSubresource = layers,
+            .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                     vk::Offset3D{static_cast<s32>(dst_w),
+                                                  static_cast<s32>(dst_h), 1}},
+        };
+        cmdbuf.blitImage(src, L::eTransferSrcOptimal, dst, L::eTransferDstOptimal, blit,
+                         vk::Filter::eLinear);
+        barrier(dst, L::eTransferDstOptimal, L::eTransferSrcOptimal, A::eTransferWrite,
+                A::eTransferRead | A::eMemoryRead);
+    });
+    rewind_show_tick = scheduler.CurrentTick();
+    scheduler.Flush(frame->render_ready);
+    main_present_window.Present(frame);
+    scheduler.DispatchWork(); // nothing else follows while the emulation is frozen
+    return true;
 }
 
 void RendererVulkan::LimitFramesAheadOfGpu() {

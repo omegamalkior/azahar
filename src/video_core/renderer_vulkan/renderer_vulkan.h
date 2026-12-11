@@ -81,6 +81,8 @@ public:
     void NotifySurfaceChanged(bool second) override;
 
     void SwapBuffers() override;
+    void SetRewindCapture(RewindFrameSink sink, u32 max_height, u32 every) override;
+    bool ShowRewindFrame(const u8* pixels, u32 width, u32 height) override;
     void TryPresent(int timeout_ms, bool is_secondary) override {}
 
 private:
@@ -94,6 +96,34 @@ private:
     void PrepareRendertarget();
     void LimitFramesAheadOfGpu() override;
     void RenderScreenshot();
+
+    // Local change (2026-12-11): rewind video (see renderer_base.h)
+    struct RewindBuffer {
+        vk::Buffer buffer{};
+        VmaAllocation allocation{};
+        u8* mapped = nullptr;
+        u32 size = 0;
+    };
+    struct RewindSlot {
+        Frame frame{};
+        RewindBuffer staging;
+        u32 width = 0, height = 0;
+        u64 tick = 0;
+        bool pending = false;
+    };
+    void RewindCapture();
+    void RewindCollect(RewindSlot& slot, bool wait);
+    void RewindMakeBuffer(RewindBuffer& buf, u32 size, bool upload);
+    void RewindFreeSlot(RewindSlot& slot);
+    void RewindFreeAll();
+    RewindFrameSink rewind_sink;
+    u32 rewind_max_height = 480, rewind_every = 2, rewind_counter = 0, rewind_next = 0;
+    std::array<RewindSlot, 4> rewind_slots;
+    RewindBuffer rewind_upload;
+    vk::Image rewind_image{};
+    VmaAllocation rewind_image_alloc{};
+    u32 rewind_image_w = 0, rewind_image_h = 0;
+    u64 rewind_show_tick = 0;
     void RenderScreenshotWithStagingCopy();
     bool TryRenderScreenshotWithHostMemory();
     void PrepareDraw(Frame* frame, const Layout::FramebufferLayout& layout);

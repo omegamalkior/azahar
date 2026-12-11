@@ -97,7 +97,7 @@
            <string>Enable rewind (press the Rewind hotkey, F9 by default, to start / stop)</string>
           </property>
           <property name="toolTip">
-           <string>Keeps in-memory snapshots of the last seconds of play. Press the Rewind hotkey to step back through them; press it again to resume.</string>
+           <string>Keeps in-memory snapshots of the last seconds of play. Press the Rewind hotkey to play the game backwards at 3x speed; press it again to carry on from the moment shown.</string>
           </property>
          </widget>
         </item>

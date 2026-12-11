@@ -19,6 +19,8 @@
 #include "core/memory.h"
 #include "core/perf_stats.h"
 #include "core/rewind.h"
+#include "video_core/gpu.h"
+#include "video_core/renderer_base.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -171,6 +173,15 @@ void Rewind::Clear(bool free_memory) {
     rewinding = false;
     loaded_this_hold = false;
     tracked_fcram = nullptr;
+    {
+        std::scoped_lock lock{entries_mutex};
+        video.clear();
+        video_bytes = 0;
+    }
+    capture_registered = false;
+    mode = Mode::Off;
+    shown = nullptr;
+    finishing = false;
     if (free_memory) {
         shadow.reset();
         raw_archive = {};
@@ -208,10 +219,42 @@ bool Rewind::Tick() {
     }
 
     if (!Settings::values.rewind_enabled.GetValue()) {
-        if (shadow || !entries.empty()) {
+        if (shadow || !entries.empty() || !video.empty()) {
             Clear(true);
         }
         return false;
+    }
+
+    const double dt = last_tick.time_since_epoch().count() != 0
+                          ? std::min(0.1, std::chrono::duration<double>(now - last_tick).count())
+                          : 0.0;
+    last_tick = now;
+    if (!rewinding) {
+        play_time += dt;
+        if (!capture_registered) {
+            RegisterCapture();
+        }
+    }
+
+    if (held && !rewinding) {
+        bool have_video = false;
+        {
+            std::scoped_lock lock{entries_mutex};
+            have_video = !video_broken && video.size() >= 2 && !entries.empty();
+        }
+        mode = have_video ? Mode::Video : Mode::Steps;
+        if (mode == Mode::Video) {
+            rewinding = true;
+            finishing = false;
+            shown = nullptr;
+            shown_count = 0;
+            play_pos = play_time;
+            LOG_INFO(Core, "Rewind: on, playing back from {:.2f} s ({} video frames, {} snapshots)",
+                     play_time, video.size(), entries.size());
+        }
+    }
+    if (rewinding && mode == Mode::Video) {
+        return TickVideoRewind(held, now);
     }
 
     if (held) {
@@ -365,6 +408,7 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
 
     auto entry = std::make_shared<Entry>();
     entry->time = now;
+    entry->t = play_time;
     const std::size_t archive_size = raw_archive.size();
     entry->archive = std::move(raw_archive);
     raw_archive = {};
@@ -429,11 +473,19 @@ void Rewind::EnforceLimits() {
         std::chrono::seconds(std::max<u32>(2, Settings::values.rewind_max_seconds.GetValue()));
     const auto now = Clock::now();
     std::scoped_lock lock{entries_mutex};
+    // The video gets up to 60 % of the cap, the snapshots the rest.
+    const std::size_t video_cap = cap / 10 * 6;
+    const double oldest_t = play_time - static_cast<double>(max_age.count());
+    while (video.size() > 2 && (video_bytes > video_cap || video.front()->t < oldest_t)) {
+        video_bytes -= video.front()->data.size();
+        video.pop_front();
+    }
+    const std::size_t snap_cap = cap - std::min(video_bytes, video_cap);
     std::size_t total = 0;
     for (const auto& e : entries) {
         total += e->Bytes();
     }
-    while (entries.size() > 1 && (total > cap || now - entries.front()->time > max_age)) {
+    while (entries.size() > 1 && (total > snap_cap || now - entries.front()->time > max_age)) {
         total -= entries.front()->Bytes();
         entries.pop_front();
     }
@@ -443,16 +495,25 @@ void Rewind::Step() {
     if (entries.empty() || system.Kernel().AreAsyncOperationsPending()) {
         return;
     }
+    // After the first load each step goes back two snapshots (a load takes most of a second).
+    std::size_t index = entries.size() - 1;
+    if (loaded_this_hold) {
+        if (index == 0) {
+            return; // the oldest snapshot is shown: stay there
+        }
+        index -= std::min<std::size_t>(index, 2);
+    }
+    LoadEntry(index);
+}
+
+bool Rewind::LoadEntry(std::size_t index) {
+    if (entries.empty() || system.Kernel().AreAsyncOperationsPending()) {
+        return false;
+    }
+    index = std::min(index, entries.size() - 1);
     WaitIdle();
     const auto t0 = Clock::now();
-    // After the first load each step goes back two snapshots (a load takes most of a second).
-    for (int jump = 0; loaded_this_hold && jump < 2; jump++) {
-        if (entries.size() < 2) {
-            if (jump == 0) {
-                return; // the oldest snapshot is shown: stay there
-            }
-            break;
-        }
+    while (entries.size() - 1 > index) {
         const auto& older = entries[entries.size() - 2];
         if (older->has_undo && !older->undo_pages.empty()) {
             std::vector<u8> raw = older->undo_compressed
@@ -488,9 +549,10 @@ void Rewind::Step() {
     system.rewind_loading = false;
     RewindMem::fcram_load_source = nullptr;
     RewindMem::compact_archive = false;
+    capture_registered = false; // the load made a new renderer
     if (!ok) {
         Clear(false);
-        return;
+        return false;
     }
     tracked_fcram = system.Memory().GetFCRAMPointer(0);
     RewindMem::TakeDirtyPages(system.Memory().GetFCRAMPointer(0), FcramSize, dirty);
@@ -500,6 +562,244 @@ void Rewind::Step() {
              "(decompress {:.1f} ms, load {:.1f} ms)",
              std::chrono::duration<double>(Clock::now() - target->time).count(), entries.size(),
              Ms(Clock::now() - t0), Ms(t1 - t0), Ms(Clock::now() - t1));
+    return true;
+}
+
+// ---- Rewind video ----
+
+void Rewind::RegisterCapture() {
+    capture_registered = true;
+    // Game frames come at up to 120 a second in this build; every 4th is plenty for 3x playback.
+    system.GPU().Renderer().SetRewindCapture(
+        [this](const u8* pixels, u32 width, u32 height) { OnVideoFrame(pixels, width, height); },
+        480, 4);
+}
+
+// Pixels are stored as a luma plane and two half-size chroma planes, each row as differences
+// from the pixel to the left, then zstd. The channel order does not matter (c1 is green).
+static void EncodeFrame(const u8* px, u32 w, u32 h, std::vector<u8>& out) {
+    const u32 cw = w / 2, ch = h / 2;
+    out.resize(std::size_t(w) * h + std::size_t(cw) * ch * 2);
+    u8* yp = out.data();
+    u8* cop = yp + std::size_t(w) * h;
+    u8* cgp = cop + std::size_t(cw) * ch;
+    for (u32 y = 0; y < h; y++) {
+        const u8* row = px + std::size_t(y) * w * 4;
+        u8 prev = 0;
+        for (u32 x = 0; x < w; x++) {
+            const u8 v = static_cast<u8>((row[x * 4] + 2 * row[x * 4 + 1] + row[x * 4 + 2]) >> 2);
+            *yp++ = static_cast<u8>(v - prev);
+            prev = v;
+        }
+    }
+    for (u32 y = 0; y < ch; y++) {
+        const u8* r0 = px + std::size_t(y) * 2 * w * 4;
+        const u8* r1 = r0 + std::size_t(w) * 4;
+        u8 pco = 128, pcg = 128;
+        for (u32 x = 0; x < cw; x++) {
+            const u8* a = r0 + x * 8;
+            const u8* b = r1 + x * 8;
+            const int s0 = a[0] + a[4] + b[0] + b[4];
+            const int s1 = a[1] + a[5] + b[1] + b[5];
+            const int s2 = a[2] + a[6] + b[2] + b[6];
+            const u8 co = static_cast<u8>(((s0 - s2) >> 3) + 128);
+            const u8 cg = static_cast<u8>(((2 * s1 - s0 - s2) >> 4) + 128);
+            *cop++ = static_cast<u8>(co - pco);
+            *cgp++ = static_cast<u8>(cg - pcg);
+            pco = co;
+            pcg = cg;
+        }
+    }
+}
+
+static void DecodeFrame(const u8* in, u32 w, u32 h, std::vector<u8>& chroma, u8* px) {
+    const u32 cw = w / 2, ch = h / 2;
+    const u8* yp = in;
+    const u8* cop = yp + std::size_t(w) * h;
+    const u8* cgp = cop + std::size_t(cw) * ch;
+    chroma.resize(std::size_t(cw) * 2);
+    const auto clamp = [](int v) { return static_cast<u8>(v < 0 ? 0 : v > 255 ? 255 : v); };
+    for (u32 y = 0; y < h; y++) {
+        if ((y & 1) == 0 && y / 2 < ch) {
+            u8 pco = 128, pcg = 128;
+            for (u32 x = 0; x < cw; x++) {
+                pco = static_cast<u8>(pco + *cop++);
+                pcg = static_cast<u8>(pcg + *cgp++);
+                chroma[x * 2] = pco;
+                chroma[x * 2 + 1] = pcg;
+            }
+        }
+        u8* row = px + std::size_t(y) * w * 4;
+        u8 prev = 0;
+        for (u32 x = 0; x < w; x++) {
+            prev = static_cast<u8>(prev + *yp++);
+            const u32 cx = std::min(x / 2, cw - 1);
+            const int co = static_cast<int>(chroma[cx * 2]) - 128;
+            const int cg = static_cast<int>(chroma[cx * 2 + 1]) - 128;
+            const int lum = prev;
+            row[x * 4] = clamp(lum - cg + co);
+            row[x * 4 + 1] = clamp(lum + cg);
+            row[x * 4 + 2] = clamp(lum - cg - co);
+            row[x * 4 + 3] = 255;
+        }
+    }
+}
+
+void Rewind::OnVideoFrame(const u8* pixels, u32 width, u32 height) {
+    if (rewinding || !Settings::values.rewind_enabled.GetValue() || width < 2 || height < 2 || (width & 1) || (height & 1)) {
+        return;
+    }
+    auto vf = std::make_shared<VideoFrame>();
+    vf->t = play_time;
+    vf->width = width;
+    vf->height = height;
+    {
+        std::scoped_lock lock{queue_mutex};
+        if (!pixel_pool.empty()) {
+            vf->data = std::move(pixel_pool.back());
+            pixel_pool.pop_back();
+        }
+    }
+    vf->data.resize(std::size_t(width) * height * 4);
+    std::memcpy(vf->data.data(), pixels, vf->data.size());
+    {
+        std::scoped_lock lock{entries_mutex};
+        video_bytes += vf->data.size();
+        video.push_back(vf);
+    }
+    Enqueue([this, vf] {
+        std::vector<u8> raw, planes;
+        {
+            std::scoped_lock lock{entries_mutex};
+            if (vf->encoded) {
+                return;
+            }
+            raw = std::move(vf->data);
+        }
+        EncodeFrame(raw.data(), vf->width, vf->height, planes);
+        auto z = Common::Compression::CompressDataZSTD(planes, 1);
+        {
+            std::scoped_lock lock{entries_mutex};
+            // Still in the list? (the byte count only tracks listed frames)
+            const bool listed =
+                std::find(video.begin(), video.end(), vf) != video.end();
+            if (listed) {
+                video_bytes -= raw.size();
+                video_bytes += z.size();
+            }
+            vf->data = std::move(z);
+            vf->encoded = true;
+        }
+        std::scoped_lock lock{queue_mutex};
+        if (pixel_pool.size() < 4) {
+            pixel_pool.push_back(std::move(raw));
+        }
+    });
+}
+
+bool Rewind::ShowVideoAt(double pos) {
+    std::shared_ptr<VideoFrame> vf;
+    {
+        std::scoped_lock lock{entries_mutex};
+        // Newest frame at or before `pos`.
+        auto it = std::upper_bound(video.begin(), video.end(), pos,
+                                   [](double p, const auto& f) { return p < f->t; });
+        if (it == video.begin()) {
+            if (video.empty()) {
+                return false;
+            }
+        } else {
+            --it;
+        }
+        vf = *it;
+        if (vf.get() == shown) {
+            return true;
+        }
+        if (!vf->encoded) {
+            return true; // the worker still has it; next tick
+        }
+    }
+    const auto planes = Common::Compression::DecompressDataZSTD(vf->data);
+    const std::size_t need =
+        std::size_t(vf->width) * vf->height + std::size_t(vf->width / 2) * (vf->height / 2) * 2;
+    if (planes.size() < need) {
+        return false;
+    }
+    show_buf.resize(std::size_t(vf->width) * vf->height * 4);
+    DecodeFrame(planes.data(), vf->width, vf->height, decode_buf, show_buf.data());
+    shown = vf.get();
+    shown_count++;
+    return system.GPU().Renderer().ShowRewindFrame(show_buf.data(), vf->width, vf->height);
+}
+
+bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
+    // dt of this tick, at 3x, backwards.
+    const double dt = last_step.time_since_epoch().count() != 0 && shown_count != 0
+                          ? std::min(0.1, std::chrono::duration<double>(now - last_step).count())
+                          : 0.0;
+    last_step = now;
+    double floor_t = 0;
+    {
+        std::scoped_lock lock{entries_mutex};
+        floor_t = std::max(entries.empty() ? 0.0 : entries.front()->t,
+                           video.empty() ? 0.0 : video.front()->t);
+    }
+    if (!held && !finishing) {
+        // Stop at the snapshot at or just before the frame shown, and keep playing down to it.
+        finishing = true;
+        std::size_t index = 0;
+        for (std::size_t i = 0; i < entries.size(); i++) {
+            if (entries[i]->t <= play_pos) {
+                index = i;
+            }
+        }
+        play_floor = entries.empty() ? play_pos : entries[index]->t;
+    }
+    const double stop_at = finishing ? play_floor : floor_t;
+    play_pos = std::max(stop_at, play_pos - dt * 3.0);
+    if (!ShowVideoAt(play_pos)) {
+        LOG_WARNING(Core, "Rewind: the renderer cannot show recorded frames; stepping instead");
+        mode = Mode::Steps;
+        video_broken = true;
+        rewinding = false;
+        return false;
+    }
+    if (finishing && play_pos <= play_floor) {
+        std::size_t index = 0;
+        for (std::size_t i = 0; i < entries.size(); i++) {
+            if (entries[i]->t <= play_floor) {
+                index = i;
+            }
+        }
+        const double from = play_time;
+        const u32 frames = shown_count;
+        const bool ok = LoadEntry(index);
+        if (ok || entries.empty()) {
+            if (ok) {
+                play_time = entries.back()->t;
+                std::scoped_lock lock{entries_mutex};
+                while (!video.empty() && video.back()->t > play_time) {
+                    video_bytes -= std::min(video_bytes, video.back()->data.size());
+                    video.pop_back();
+                }
+            }
+            rewinding = false;
+            finishing = false;
+            loaded_this_hold = false;
+            shown = nullptr;
+            mode = Mode::Off;
+            last_snapshot = Clock::now();
+            last_tick = {};
+            LOG_INFO(Core,
+                     "Rewind: off, resumed {:.2f} s back ({} video frames shown, {} snapshots "
+                     "left)",
+                     from - play_time, frames, entries.size());
+            return false;
+        }
+        // Async operations pending: try again next tick.
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return true;
 }
 
 void Rewind::PacingSample(Clock::time_point now) {

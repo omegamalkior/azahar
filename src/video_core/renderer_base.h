@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <functional>
 #include "common/common_types.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/rasterizer_interface.h"
@@ -46,6 +47,16 @@ public:
 
     /// Finalize rendering the guest frame and draw into the presentation texture
     virtual void SwapBuffers() = 0;
+
+    // Local change (2026-12-11): rewind video. The sink gets a small copy of what is drawn to
+    // the window (4 bytes per pixel, in the window surface's channel order) for every
+    // `every`-th new game frame, a few frames late. An empty sink stops it.
+    using RewindFrameSink = std::function<void(const u8* pixels, u32 width, u32 height)>;
+    virtual void SetRewindCapture(RewindFrameSink sink, u32 max_height, u32 every) {}
+    /// Shows a frame the sink got earlier, scaled to the window. False if not supported.
+    virtual bool ShowRewindFrame(const u8* pixels, u32 width, u32 height) {
+        return false;
+    }
 
     /// Draws the latest frame to the window waiting timeout_ms for a frame to arrive (Renderer
     /// specific implementation)

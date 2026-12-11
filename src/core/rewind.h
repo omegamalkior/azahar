@@ -66,6 +66,7 @@ public:
 private:
     struct Entry {
         std::chrono::steady_clock::time_point time;
+        double t = 0; // play time (seconds of emulation that ran), see `play_time`
         std::vector<u8> archive; // zstd once `archive_compressed`
         bool archive_compressed = false;
         std::vector<u32> undo_pages; // pages restored by `undo` (FCRAM state of this snapshot)
@@ -80,6 +81,34 @@ private:
     void TakeSnapshot(std::chrono::steady_clock::time_point now);
     bool Baseline(u8* fcram);
     void Step();
+    bool LoadEntry(std::size_t index);
+
+    // Rewind video: small copies of the picture, recorded as the game runs, played backwards at
+    // 3x while rewinding (like The Oracles Project). The state is loaded once, when rewinding
+    // stops, from the snapshot at or just before the frame shown.
+    struct VideoFrame {
+        double t = 0;
+        u32 width = 0, height = 0;
+        std::vector<u8> data; // raw pixels until `encoded`
+        bool encoded = false;
+    };
+    void OnVideoFrame(const u8* pixels, u32 width, u32 height);
+    bool ShowVideoAt(double pos);
+    bool TickVideoRewind(bool held, std::chrono::steady_clock::time_point now);
+    void RegisterCapture();
+    std::deque<std::shared_ptr<VideoFrame>> video; // guarded by entries_mutex
+    std::size_t video_bytes = 0;                   // guarded by entries_mutex
+    std::vector<std::vector<u8>> pixel_pool;       // guarded by queue_mutex
+    std::vector<u8> decode_buf, show_buf;
+    bool capture_registered = false;
+    double play_time = 0; // seconds of emulation since boot, not counting rewinds and pauses
+    std::chrono::steady_clock::time_point last_tick{};
+    enum class Mode { Off, Video, Steps } mode = Mode::Off;
+    double play_pos = 0, play_floor = 0;
+    const VideoFrame* shown = nullptr;
+    bool finishing = false;
+    bool video_broken = false;
+    u32 shown_count = 0;
     void EnforceLimits();
     void PacingSample(std::chrono::steady_clock::time_point now);
 

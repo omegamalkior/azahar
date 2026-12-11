@@ -49,6 +49,9 @@
 #include "citra_qt/camera/qt_multimedia_camera.h"
 #include "citra_qt/camera/still_image_camera.h"
 #include "citra_qt/citra_qt.h"
+
+// Local change (2026-12-11): state of the Rewind toggle hotkey.
+static bool rewind_toggled_on = false;
 #include "citra_qt/compatibility_list.h"
 #include "citra_qt/configuration/config.h"
 #include "citra_qt/configuration/configure_dialog.h"
@@ -1029,15 +1032,20 @@ void GMainWindow::InitializeHotkeys() {
     };
     hotkey_registry.SetHoldCallback(main_window, turbo_hold, turbo_callback);
 
-    // Local change (2026-12-11): Rewind, hold to step back through in-memory snapshots
-    // (core/rewind.cpp), release to resume. Keyboard (default F9) or a controller button.
-    const QString rewind_hold = QStringLiteral("Rewind");
-    hotkey_registry.SetHoldCallback(main_window, rewind_hold, [this](bool held) {
-        if (held && !emulation_running) {
+    // Local change (2026-12-11): Rewind is a toggle: press once to step back through the
+    // in-memory snapshots (core/rewind.cpp), press again to resume. Keyboard (default F9) or a
+    // controller button (the controller monitor fires the shortcut once per press).
+    connect_shortcut(QStringLiteral("Rewind"), [this] {
+        if (!emulation_running) {
+            rewind_toggled_on = false;
+            system.SetRewindHeld(false);
             return;
         }
-        system.SetRewindHeld(held);
+        rewind_toggled_on = !rewind_toggled_on;
+        system.SetRewindHeld(rewind_toggled_on);
     });
+    // A held key must not flip the toggle back and forth.
+    hotkey_registry.GetHotkey(main_window, QStringLiteral("Rewind"), this)->setAutoRepeat(false);
 }
 
 void GMainWindow::SetDefaultUIGeometry() {
@@ -2135,6 +2143,8 @@ void GMainWindow::ShutdownGame() {
     UpdateSaveStates();
 
     emulation_running = false;
+    rewind_toggled_on = false; // local change: rewind toggle ends with the emulation
+    system.SetRewindHeld(false);
 
     game_title.clear();
     UpdateWindowTitle();

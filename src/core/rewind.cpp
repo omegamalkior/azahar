@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -13,11 +14,16 @@
 #include <string>
 #include "common/logging/log.h"
 #include "common/settings.h"
+#include "common/rewind_diagnostic.h"
+#include "common/rewind_preferences.h"
 #include "common/zstd_compression.h"
 #include "core/core.h"
+#include "core/core_timing.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
 #include "core/perf_stats.h"
+#include "audio_core/audio_types.h"
+#include "audio_core/dsp_interface.h"
 #include "core/rewind.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
@@ -130,6 +136,10 @@ Rewind::~Rewind() {
 }
 
 void Rewind::WorkerLoop() {
+#ifdef _WIN32
+    // Compression must never take CPU time from the emulation thread.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#endif
     for (;;) {
         std::function<void()> job;
         {
@@ -165,6 +175,9 @@ void Rewind::WaitIdle() {
 }
 
 void Rewind::Clear(bool free_memory) {
+    if (rewind_handoff && !system.rewind_loading && system.IsPoweredOn()) {
+        system.DSP().AdoptForward(std::move(rewind_handoff));
+    }
     WaitIdle();
     {
         std::scoped_lock lock{entries_mutex};
@@ -177,6 +190,10 @@ void Rewind::Clear(bool free_memory) {
         std::scoped_lock lock{entries_mutex};
         video.clear();
         video_bytes = 0;
+    }
+    {
+        std::scoped_lock lock{audio_mutex};
+        audio_first = audio_total = 0;
     }
     capture_registered = false;
     mode = Mode::Off;
@@ -203,6 +220,11 @@ bool Rewind::Tick() {
     }
 
     bool held = held_request;
+    if (RewindDiagnostic::Enabled()) {
+        held = *reinterpret_cast<volatile u8*>(RewindDiagnostic::Buffer() + 8) != 0;
+        if (new_frame && frame % 30 == 0)
+            RewindDiagnostic::Emit('F', frame);
+    }
     if (test_start >= 0) {
         const double t = std::chrono::duration<double>(now - created).count();
         bool holding = false;
@@ -225,12 +247,10 @@ bool Rewind::Tick() {
         return false;
     }
 
-    const double dt = last_tick.time_since_epoch().count() != 0
-                          ? std::min(0.1, std::chrono::duration<double>(now - last_tick).count())
-                          : 0.0;
-    last_tick = now;
     if (!rewinding) {
-        play_time += dt;
+        // Match saved frame times to the DSP's emulated timeline. Renderer
+        // warmup and restore stalls must not add seconds of fictitious history.
+        play_time = std::chrono::duration<double>(system.CoreTiming().GetGlobalTimeUs()).count();
         if (!capture_registered) {
             RegisterCapture();
         }
@@ -248,6 +268,10 @@ bool Rewind::Tick() {
             finishing = false;
             shown = nullptr;
             shown_count = 0;
+            gran_left = 0;
+            audio_cursor = audio_pushed = audio_nonzero = 0;
+            RewindDiagnostic::Emit('B', audio_total);
+            system.DSP().RewindOutput(true);
             play_pos = play_time;
             LOG_INFO(Core, "Rewind: on, playing back from {:.2f} s ({} video frames, {} snapshots)",
                      play_time, video.size(), entries.size());
@@ -409,6 +433,10 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
     auto entry = std::make_shared<Entry>();
     entry->time = now;
     entry->t = play_time;
+    {
+        std::scoped_lock lock{audio_mutex};
+        entry->audio_pos = audio_total;
+    }
     const std::size_t archive_size = raw_archive.size();
     entry->archive = std::move(raw_archive);
     raw_archive = {};
@@ -569,10 +597,11 @@ bool Rewind::LoadEntry(std::size_t index) {
 
 void Rewind::RegisterCapture() {
     capture_registered = true;
-    // Game frames come at up to 120 a second in this build; every 4th is plenty for 3x playback.
+    // Game frames come at up to 120 a second in this build. Every 6th (20 a second) still gives
+    // 40 frames a second when played back at 2x; 360 lines keep the copy cheap.
     system.GPU().Renderer().SetRewindCapture(
         [this](const u8* pixels, u32 width, u32 height) { OnVideoFrame(pixels, width, height); },
-        480, 4);
+        360, 6);
 }
 
 // Pixels are stored as a luma plane and two half-size chroma planes, each row as differences
@@ -645,12 +674,231 @@ static void DecodeFrame(const u8* in, u32 w, u32 h, std::vector<u8>& chroma, u8*
     }
 }
 
+void Rewind::OnAudio(const std::array<s16, 2>* samples, std::size_t count) {
+    if (rewinding || !Settings::values.rewind_enabled.GetValue()) {
+        return;
+    }
+    std::scoped_lock lock{audio_mutex};
+    if (audio_ring.empty()) {
+        audio_ring.resize(std::size_t(AudioCore::native_sample_rate) * 64);
+    }
+    if (!count) {
+        return;
+    }
+    // The final ring contents need at most two contiguous copies, even if
+    // the incoming batch alone is larger than the history capacity.
+    const auto kept = std::min(count, audio_ring.size());
+    const auto skipped = count - kept;
+    const auto index = static_cast<std::size_t>((audio_total + skipped) % audio_ring.size());
+    const auto first = std::min(kept, audio_ring.size() - index);
+    std::copy_n(samples + skipped, first, audio_ring.begin() + index);
+    std::copy_n(samples + skipped + first, kept - first, audio_ring.begin());
+    if (RewindDiagnostic::Enabled())
+        RewindDiagnostic::Emit('A', audio_total, samples, static_cast<u32>(count*4));
+    audio_total += count;
+    if (audio_total > audio_ring.size()) {
+        audio_first = std::max<u64>(audio_first, audio_total - audio_ring.size());
+    }
+}
+
+void Rewind::TruncateAudio(u64 cursor) {
+    std::scoped_lock lock{audio_mutex};
+    RewindDiagnostic::Emit('T', cursor);
+    audio_total = std::min(audio_total, cursor);
+    // Moving the write position back cannot recover overwritten samples.
+    // A restore before the retained portion starts an empty timeline.
+    audio_first = std::min(audio_first, audio_total);
+}
+
+void Rewind::ReleaseAudio(u64 start) {
+    if (!system.DSP().RewindUsesFifo()) {
+        system.DSP().RewindOutput(false);
+        return;
+    }
+    // Only copy retained forward PCM, at most eight seconds. The destination
+    // is independent of ring rewrites while the restored game restarts.
+    std::vector<std::array<s16, 2>> forward;
+    {
+        std::scoped_lock lock{audio_mutex};
+        if (start >= audio_first && start < audio_total) {
+            const auto count = static_cast<std::size_t>(
+                std::min<u64>(audio_total - start, 8 * AudioCore::native_sample_rate));
+            const auto index = static_cast<std::size_t>(start % audio_ring.size());
+            const auto first = std::min(count, audio_ring.size() - index);
+            forward.reserve(count);
+            const auto begin = audio_ring.begin() + index;
+            forward.insert(forward.end(), begin, begin + first);
+            forward.insert(forward.end(), audio_ring.begin(), audio_ring.begin() + (count - first));
+        }
+    }
+    RewindDiagnostic::Emit('R', start);
+    rewind_handoff = system.DSP().ReleaseForward(std::move(forward));
+}
+
+// Both clocks use game seconds per second of rewind.
+static constexpr u32 RewindSpeed = 2;
+
+void Rewind::PlayAudio(double stop_at, double elapsed) {
+    constexpr u32 Rate = AudioCore::native_sample_rate;
+    constexpr u32 Granule = Rate / 20; // 50 ms, read at native pitch
+    constexpr u32 Fade = 96;
+    // Cover 100 ms of ordinary tick jitter. Budget
+    // whole callbacks, leaving at least half of the stereo FIFO free.
+    constexpr u32 Block = 1024;
+    constexpr u32 TickFrames = (Rate + 9) / 10;
+    constexpr u32 Reserve = ((TickFrames + Block - 1) / Block) * Block;
+    static_assert(Reserve <= 4096);
+    if (!shown_count) {
+        return;
+    }
+    auto& dsp = system.DSP();
+    const bool buffered = dsp.RewindUsesFifo();
+    const auto queued = dsp.RewindFifoFill();
+    const auto frames = [](double seconds) {
+        return static_cast<u64>(std::llround(std::max(0.0, seconds) * Rate / RewindSpeed));
+    };
+    // A queued sink needs future audio. A push-only frontend instead needs
+    // the samples since the last tick, including the final partial tick.
+    const u64 span = frames((buffered ? play_pos : play_time) - stop_at);
+    const u64 target = buffered ? Reserve : frames(play_time - play_pos);
+    // After a stall longer than our entire reserve, do not replay missed
+    // history late. Never discard queued samples from the producer thread.
+    // The callback itself can stall with the renderer. A nonempty FIFO
+    // then hides lost wall time. Count frames already queued once, and
+    // seek only when a complete grain has fallen behind the video clock.
+    const u64 next_cursor = frames(play_time - play_pos) + queued;
+    const bool drained = buffered && ((!queued && elapsed * Rate > Reserve) ||
+                                      next_cursor > audio_cursor + Granule);
+    if (drained) {
+        audio_cursor = next_cursor;
+    }
+    const bool skip = !buffered && target > audio_cursor + Reserve;
+    if (skip) {
+        audio_cursor = target - Reserve;
+    }
+    const u64 consumed = buffered ? queued : audio_cursor;
+    if (span <= consumed) {
+        return;
+    }
+    const u64 available = span - consumed;
+    if (target <= consumed) {
+        return;
+    }
+    const auto budget = static_cast<u32>(
+        std::min<u64>({Reserve, available, target - consumed}));
+
+    std::array<std::array<s16, 2>, Reserve> chunk;
+    std::unique_lock lock{audio_mutex};
+    if (audio_ring.empty()) {
+        return;
+    }
+    // A single clock for all grains. Reusing the displayed frame for each
+    // grain repeats the same sound when one tick replenishes several grains.
+    bool seed = audio_pushed == 0 || drained || skip;
+    if (seed) {
+        gran_left = 0;
+    }
+    u32 written = 0;
+    while (written < budget) {
+        if (gran_left == 0) {
+            if (seed) {
+                seed = false;
+                const double anchor = buffered ? play_pos :
+                    play_time - static_cast<double>(audio_cursor) * RewindSpeed / Rate;
+                const double ahead = std::max(0.0, anchor - shown_t);
+                gran_pos = std::min<u64>(audio_total, shown_audio_pos +
+                    static_cast<u64>(std::llround(ahead * Rate)));
+                if (buffered) {
+                    gran_pos -= std::min<u64>(gran_pos, queued * RewindSpeed);
+                }
+            } else {
+                gran_pos -= std::min<u64>(gran_pos, RewindSpeed * Granule);
+            }
+            RewindDiagnostic::Emit('G', gran_pos);
+            gran_left = Granule;
+        }
+        const u32 n = std::min(gran_left, budget - written);
+        for (u32 k = 0; k < n; k++) {
+            const u32 p = Granule - gran_left + k;
+            std::array<s16, 2> v{};
+            if (gran_pos > p && gran_pos - 1 - p < audio_total &&
+                gran_pos - 1 - p >= audio_first) {
+                v = audio_ring[(gran_pos - 1 - p) % audio_ring.size()];
+                const auto end_distance = available - written - k - 1;
+                const auto edge = std::min<u64>(std::min(p, Granule - 1 - p), end_distance);
+                if (edge < Fade) {
+                    v[0] = static_cast<s16>(v[0] * static_cast<int>(edge) / static_cast<int>(Fade));
+                    v[1] = static_cast<s16>(v[1] * static_cast<int>(edge) / static_cast<int>(Fade));
+                }
+            }
+            chunk[written + k] = v;
+            audio_nonzero += (v[0] != 0 || v[1] != 0);
+        }
+        audio_pushed += n;
+        audio_cursor += n;
+        gran_left -= n;
+        written += n;
+    }
+    lock.unlock();
+    if (RewindDiagnostic::Enabled())
+        RewindDiagnostic::Emit('P', audio_pushed-written, chunk.data(), written*4);
+    dsp.RewindPush({chunk.data(), written});
+}
+
+// "<< REWIND" at the top of the frame shown.
+static void DrawRewindText(u8* px, u32 w, u32 h) {
+    static constexpr u8 Glyphs[][7] = {
+        {0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02}, // <
+        {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, // R
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, // E
+        {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}, // W
+        {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F}, // I
+        {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, // N
+        {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E}, // D
+    };
+    static constexpr int Text[] = {0, 0, -1, 1, 2, 3, 4, 5, 6};
+    const u32 s = std::max<u32>(2, h / 160);
+    const u32 text_w = static_cast<u32>(std::size(Text)) * 6 * s;
+    if (w < text_w + 2 * s || h < 12 * s) {
+        return;
+    }
+    const u32 x0 = (w - text_w) / 2, y0 = s * 4; // top centre, clear of the game's HUD corners
+    const auto block = [&](u32 bx, u32 by, u8 c) {
+        for (u32 y = by; y < by + s; y++) {
+            u8* row = px + (std::size_t(y) * w + bx) * 4;
+            for (u32 x = 0; x < s; x++) {
+                row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = c;
+            }
+        }
+    };
+    for (int pass = 0; pass < 2; pass++) { // shadow, then white
+        const u32 off = pass == 0 ? std::max<u32>(1, s / 2) : 0;
+        for (std::size_t i = 0; i < std::size(Text); i++) {
+            if (Text[i] < 0) {
+                continue;
+            }
+            for (u32 r = 0; r < 7; r++) {
+                for (u32 c = 0; c < 5; c++) {
+                    if (Glyphs[Text[i]][r] & (0x10 >> c)) {
+                        block(x0 + static_cast<u32>(i) * 6 * s + c * s + off, y0 + r * s + off,
+                              pass == 0 ? 0 : 255);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void Rewind::OnVideoFrame(const u8* pixels, u32 width, u32 height) {
     if (rewinding || !Settings::values.rewind_enabled.GetValue() || width < 2 || height < 2 || (width & 1) || (height & 1)) {
         return;
     }
     auto vf = std::make_shared<VideoFrame>();
     vf->t = play_time;
+    {
+        std::scoped_lock lock{audio_mutex};
+        vf->audio_pos = audio_total;
+    }
     vf->width = width;
     vf->height = height;
     {
@@ -698,6 +946,7 @@ void Rewind::OnVideoFrame(const u8* pixels, u32 width, u32 height) {
 }
 
 bool Rewind::ShowVideoAt(double pos) {
+    const bool indicator = !finishing && Settings::rewind_indicator.load();
     std::shared_ptr<VideoFrame> vf;
     {
         std::scoped_lock lock{entries_mutex};
@@ -711,12 +960,31 @@ bool Rewind::ShowVideoAt(double pos) {
         } else {
             --it;
         }
-        vf = *it;
-        if (vf.get() == shown) {
-            return true;
+        // A short toggle can arrive while the newest capture is still encoding.
+        // Start on the nearest ready frame and keep both clocks at that point.
+        const auto requested = it;
+        while (!(*it)->encoded && it != video.begin()) {
+            --it;
         }
-        if (!vf->encoded) {
-            return true; // the worker still has it; next tick
+        if (!(*it)->encoded) {
+            // If the requested frame is still pending at release, strip the
+            // label from the last displayed frame before waiting for restore.
+            if (!shown || shown_indicator == indicator) {
+                return true;
+            }
+            it = std::find_if(video.begin(), video.end(),
+                              [this](const auto& f) { return f.get() == shown; });
+            if (it == video.end()) {
+                return true;
+            }
+        }
+        vf = *it;
+        if (it != requested && !shown && !finishing) {
+            play_pos = std::max(vf->t, entries.empty() ? 0.0 : entries.front()->t);
+        }
+        // Release and preference changes must redraw even at the history floor.
+        if (vf.get() == shown && shown_indicator == indicator) {
+            return true;
         }
     }
     const auto planes = Common::Compression::DecompressDataZSTD(vf->data);
@@ -727,15 +995,42 @@ bool Rewind::ShowVideoAt(double pos) {
     }
     show_buf.resize(std::size_t(vf->width) * vf->height * 4);
     DecodeFrame(planes.data(), vf->width, vf->height, decode_buf, show_buf.data());
+    const bool changed_frame = shown != vf.get();
     shown = vf.get();
-    shown_count++;
-    return system.GPU().Renderer().ShowRewindFrame(show_buf.data(), vf->width, vf->height);
+    shown_indicator = indicator;
+    shown_t = vf->t;
+    shown_audio_pos = vf->audio_pos;
+    if (changed_frame) {
+        ++shown_count;
+    }
+    if (indicator) {
+        DrawRewindText(show_buf.data(), vf->width, vf->height);
+    }
+    if (changed_frame && shown_count == 60) {
+        // Test aid (AZAHAR_REWIND_DUMP=path): the 60th frame shown, as "width height" + raw pixels.
+        if (const char* path = std::getenv("AZAHAR_REWIND_DUMP"); path && *path) {
+            if (std::FILE* f = std::fopen(path, "wb")) {
+                std::fprintf(f, "%u %u\n", vf->width, vf->height);
+                std::fwrite(show_buf.data(), 1, show_buf.size(), f);
+                std::fclose(f);
+            }
+        }
+    }
+    const bool presented = system.GPU().Renderer().ShowRewindFrame(show_buf.data(), vf->width, vf->height);
+    if (RewindDiagnostic::Enabled() && presented) {
+        const double info[] = {pos, shown_t, static_cast<double>(shown_audio_pos),
+                               static_cast<double>(vf->width), static_cast<double>(vf->height)};
+        RewindDiagnostic::Emit(indicator ? 'I' : 'N', shown_count, info, sizeof(info));
+        if (shown_count == 1 || (!indicator && finishing && !changed_frame))
+            RewindDiagnostic::Emit('V', shown_count, show_buf.data(), static_cast<u32>(show_buf.size()));
+    }
+    return presented;
 }
 
 bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
-    // dt of this tick, at 3x, backwards.
+    // dt of this tick, at 2x, backwards.
     const double dt = last_step.time_since_epoch().count() != 0 && shown_count != 0
-                          ? std::min(0.1, std::chrono::duration<double>(now - last_step).count())
+                          ? std::chrono::duration<double>(now - last_step).count()
                           : 0.0;
     last_step = now;
     double floor_t = 0;
@@ -754,15 +1049,25 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
             }
         }
         play_floor = entries.empty() ? play_pos : entries[index]->t;
+        // Switch on the release tick, before video catch-up or deserialization.
+        ReleaseAudio(entries.empty() ? shown_audio_pos : entries[index]->audio_pos);
     }
     const double stop_at = finishing ? play_floor : floor_t;
-    play_pos = std::max(stop_at, play_pos - dt * 3.0);
+    play_pos = std::max(stop_at, play_pos - dt * RewindSpeed);
     if (!ShowVideoAt(play_pos)) {
         LOG_WARNING(Core, "Rewind: the renderer cannot show recorded frames; stepping instead");
         mode = Mode::Steps;
         video_broken = true;
+        if (rewind_handoff) {
+            system.DSP().AdoptForward(std::move(rewind_handoff));
+        } else {
+            system.DSP().RewindOutput(false);
+        }
         rewinding = false;
         return false;
+    }
+    if (!finishing) {
+        PlayAudio(stop_at, dt);
     }
     if (finishing && play_pos <= play_floor) {
         std::size_t index = 0;
@@ -775,6 +1080,7 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
         const u32 frames = shown_count;
         const bool ok = LoadEntry(index);
         if (ok || entries.empty()) {
+            rewind_handoff.reset();
             if (ok) {
                 play_time = entries.back()->t;
                 std::scoped_lock lock{entries_mutex};
@@ -782,6 +1088,8 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
                     video_bytes -= std::min(video_bytes, video.back()->data.size());
                     video.pop_back();
                 }
+                // Snapshot audio positions are independent of video retention.
+                TruncateAudio(entries.back()->audio_pos);
             }
             rewinding = false;
             finishing = false;
@@ -792,8 +1100,8 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
             last_tick = {};
             LOG_INFO(Core,
                      "Rewind: off, resumed {:.2f} s back ({} video frames shown, {} snapshots "
-                     "left)",
-                     from - play_time, frames, entries.size());
+                     "left; sound: {} samples played, {} not silent)",
+                     from - play_time, frames, entries.size(), audio_pushed, audio_nonzero);
             return false;
         }
         // Async operations pending: try again next tick.

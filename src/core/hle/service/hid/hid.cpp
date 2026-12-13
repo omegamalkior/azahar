@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include "common/rewind_diagnostic.h"
 #include <cmath>
 #include <numeric>
 #include <boost/serialization/array.hpp>
@@ -217,7 +218,14 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         state.debug.Assign(buttons[Debug - BUTTON_HID_BEGIN]->GetStatus());
         state.gpio14.Assign(buttons[Gpio14 - BUTTON_HID_BEGIN]->GetStatus());
 
-        const InputOverride input = GetInputOverride();
+        auto input = GetInputOverride();
+        if (RewindDiagnostic::Enabled()) {
+            const auto* control = RewindDiagnostic::Buffer();
+            input.buttons = *reinterpret_cast<const volatile u32*>(control+12);
+            input.circle_pad_set = true;
+            input.circle_pad_x = *reinterpret_cast<const volatile s16*>(control+16);
+            input.circle_pad_y = *reinterpret_cast<const volatile s16*>(control+18);
+        }
         state.hex |= input.buttons;
 
         // Get current circle pad position and update circle pad direction

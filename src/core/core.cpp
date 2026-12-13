@@ -697,8 +697,12 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
             *this, multithread, Settings::values.enable_dsp_lle_jit.GetValue());
     }
 
-    dsp_core->SetSink(Settings::values.output_type.GetValue(),
-                      Settings::values.output_device.GetValue());
+    if (rewind_loading && rewind && rewind->rewind_handoff) {
+        dsp_core->AdoptForward(std::move(rewind->rewind_handoff));
+    } else {
+        dsp_core->SetSink(Settings::values.output_type.GetValue(),
+                          Settings::values.output_device.GetValue());
+    }
     dsp_core->EnableStretching(Settings::values.enable_audio_stretching.GetValue());
 
     service_manager = std::make_unique<Service::SM::ServiceManager>(*this);
@@ -865,6 +869,9 @@ void System::Shutdown(bool is_deserializing) {
     }
     archive_manager.reset();
     service_manager.reset();
+    if (rewind && !(is_deserializing && rewind_loading)) {
+        rewind->rewind_handoff.reset();
+    }
     dsp_core.reset();
     kernel.reset();
     cpu_cores.clear();
@@ -1132,4 +1139,13 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
 
 SERIALIZE_IMPL(System)
 
+} // namespace Core
+
+namespace Core {
+// Local change (2026-12-11): the DSP output is recorded for the rewind sound.
+void System::RewindAudio(const std::array<s16, 2>* samples, std::size_t count) {
+    if (rewind) {
+        rewind->OnAudio(samples, count);
+    }
+}
 } // namespace Core

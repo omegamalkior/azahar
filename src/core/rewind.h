@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -29,6 +30,8 @@
 #include <thread>
 #include <vector>
 #include "common/common_types.h"
+
+namespace AudioCore { struct RewindHandoff; }
 
 namespace Core {
 
@@ -60,12 +63,18 @@ public:
     /// run this slice (rewind is showing a restored frame).
     bool Tick();
 
+    /// DSP output as it is produced (any thread).
+    void OnAudio(const std::array<s16, 2>* samples, std::size_t count);
+
     /// Drops all snapshots (boot, reset, stop, manual state load).
     void Clear(bool free_memory);
 
 private:
+    friend class System;
+    std::unique_ptr<AudioCore::RewindHandoff> rewind_handoff;
     struct Entry {
         std::chrono::steady_clock::time_point time;
+        u64 audio_pos = 0;
         double t = 0; // play time (seconds of emulation that ran), see `play_time`
         std::vector<u8> archive; // zstd once `archive_compressed`
         bool archive_compressed = false;
@@ -84,10 +93,11 @@ private:
     bool LoadEntry(std::size_t index);
 
     // Rewind video: small copies of the picture, recorded as the game runs, played backwards at
-    // 3x while rewinding (like The Oracles Project). The state is loaded once, when rewinding
+    // 2x while rewinding (like The Oracles Project). The state is loaded once, when rewinding
     // stops, from the snapshot at or just before the frame shown.
     struct VideoFrame {
         double t = 0;
+        u64 audio_pos = 0; // `audio_total` when the frame was recorded
         u32 width = 0, height = 0;
         std::vector<u8> data; // raw pixels until `encoded`
         bool encoded = false;
@@ -106,8 +116,25 @@ private:
     enum class Mode { Off, Video, Steps } mode = Mode::Off;
     double play_pos = 0, play_floor = 0;
     const VideoFrame* shown = nullptr;
+    bool shown_indicator = false;
     bool finishing = false;
     bool video_broken = false;
+
+    // Rewind sound: the last minute of DSP output; played backwards in 50 ms pieces.
+    void PlayAudio(double stop_at, double elapsed = 0.0);
+    void ReleaseAudio(u64 start);
+    std::mutex audio_mutex;
+    std::vector<std::array<s16, 2>> audio_ring;
+    // Only [audio_first, audio_total) still contains this timeline's samples.
+    u64 audio_first = 0;
+    u64 audio_total = 0;
+    void TruncateAudio(u64 cursor);
+    double shown_t = 0;
+    u64 shown_audio_pos = 0;
+    u64 gran_pos = 0;
+    u32 gran_left = 0;
+    u64 audio_cursor = 0; // timeline frames, including skipped push-only backlog
+    u64 audio_pushed = 0, audio_nonzero = 0; // stats for the log
     u32 shown_count = 0;
     void EnforceLimits();
     void PacingSample(std::chrono::steady_clock::time_point now);

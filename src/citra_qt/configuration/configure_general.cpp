@@ -11,6 +11,7 @@
 #include "citra_qt/uisettings.h"
 #include "common/file_util.h"
 #include "common/settings.h"
+#include "common/rewind_preferences.h"
 #include "ui_configure_general.h"
 
 // The QSlider doesn't have an easy way to set a custom step amount,
@@ -41,6 +42,10 @@ ConfigureGeneral::ConfigureGeneral(QWidget* parent)
     ui->emulation_speed_combo->setVisible(!Settings::IsConfiguringGlobal());
     ui->screenshot_combo->setVisible(!Settings::IsConfiguringGlobal());
     ui->toggle_rewind->setVisible(Settings::IsConfiguringGlobal());
+    ui->toggle_rewind_indicator->setVisible(Settings::IsConfiguringGlobal());
+    ui->toggle_rewind_fade->setVisible(Settings::IsConfiguringGlobal());
+    connect(ui->toggle_rewind, &QCheckBox::toggled, ui->toggle_rewind_indicator, &QWidget::setEnabled);
+    connect(ui->toggle_rewind, &QCheckBox::toggled, ui->toggle_rewind_fade, &QWidget::setEnabled);
     ui->rewind_memory_layout->setVisible(Settings::IsConfiguringGlobal());
 #ifndef __unix__
     ui->toggle_gamemode->setVisible(false);
@@ -102,6 +107,10 @@ void ConfigureGeneral::SetConfiguration() {
         ui->toggle_gamemode->setChecked(Settings::values.enable_gamemode.GetValue());
 #endif
         ui->toggle_rewind->setChecked(Settings::values.rewind_enabled.GetValue());
+        ui->toggle_rewind_indicator->setChecked(Settings::rewind_indicator.load());
+        ui->toggle_rewind_fade->setChecked(Settings::rewind_audio_fade.load());
+        ui->toggle_rewind_indicator->setEnabled(ui->toggle_rewind->isChecked());
+        ui->toggle_rewind_fade->setEnabled(ui->toggle_rewind->isChecked());
         ui->rewind_memory_mb->setValue(
             static_cast<int>(Settings::values.rewind_memory_mb.GetValue()));
     }
@@ -167,6 +176,10 @@ void ConfigureGeneral::ResetDefaults() {
     }
 
     FileUtil::Delete(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "qt-config.ini");
+    // QtConfig saves again during shutdown. Forget the override before it can be restored.
+    Settings::rewind_indicator = true;
+    Settings::rewind_audio_fade_explicit = false;
+    Settings::rewind_audio_fade = Settings::RewindAudioFadeDefault;
     FileUtil::DeleteDirRecursively(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "custom");
     qApp->quit();
 }
@@ -195,6 +208,12 @@ void ConfigureGeneral::ApplyConfiguration() {
         Settings::values.enable_gamemode = ui->toggle_gamemode->isChecked();
 #endif
         Settings::values.rewind_enabled = ui->toggle_rewind->isChecked();
+        Settings::rewind_indicator = ui->toggle_rewind_indicator->isChecked();
+        const bool fade = ui->toggle_rewind_fade->isChecked();
+        if (fade != Settings::rewind_audio_fade.load()) {
+            Settings::rewind_audio_fade_explicit = true;
+            Settings::rewind_audio_fade = fade;
+        }
         Settings::values.rewind_memory_mb = static_cast<u32>(ui->rewind_memory_mb->value());
     }
 }

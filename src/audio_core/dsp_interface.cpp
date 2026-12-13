@@ -11,10 +11,62 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
+#include "common/rewind_preferences.h"
 #include "core/core.h"
 #include "core/dumping/backend.h"
 
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#include <thread>
+#include <SoundTouch.h>
+#include "common/rewind_diagnostic.h"
+
+unsigned char* RewindDiagnostic::Buffer() {
+#ifdef _WIN32
+    static auto* buffer = [] {
+        const auto name = std::getenv("AZAHAR_REWIND_QA");
+        if (!name || std::strncmp(name, "Local\\AzaharRewind-", 19) != 0)
+            std::_Exit(77);
+        auto h = OpenFileMappingA(FILE_MAP_WRITE, FALSE, name);
+        if (!h) std::_Exit(78);
+        auto* data = static_cast<unsigned char*>(MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 64u<<20));
+        CloseHandle(h);
+        if (!data) std::_Exit(79);
+        return data;
+    }();
+    return buffer;
+#else
+    std::_Exit(77);
+#endif
+}
+
 namespace AudioCore {
+class RewindCaptureSink final : public Sink {
+public:
+    unsigned int GetNativeSampleRate() const override { return native_sample_rate; }
+    void SetPaused(bool value) override { paused = value; }
+    void SetCallback(std::function<void(s16*, std::size_t)> cb) override {
+        pump = std::jthread([this, cb = std::move(cb)](std::stop_token stop) {
+            std::array<s16, 512> pcm{};
+            auto tick = std::chrono::steady_clock::now();
+            while (!stop.stop_requested()) {
+                if (!paused.load()) {
+                    cb(pcm.data(), 256);
+                    RewindDiagnostic::Emit('O', 0, pcm.data(), sizeof(pcm));
+                }
+                tick += std::chrono::nanoseconds(256000000000LL / native_sample_rate);
+                tick = std::max(tick, std::chrono::steady_clock::now());
+                std::this_thread::sleep_until(tick);
+            }
+        });
+    }
+private:
+    std::atomic<bool> paused{false};
+    std::jthread pump;
+};
+
 
 namespace {
 /// Amount of CSND frames to wait until they are outputted on their own
@@ -23,6 +75,158 @@ constexpr u32 CsndFramesBeforeDspIdle = 2;
 /// Max amount of CSND pending samples.
 constexpr std::size_t MaxCsndPendingSamples = samples_per_frame * 4;
 } // namespace
+
+// The sink callback outlives the old DSP during a rewind load. Never call a
+// detached DSP or wait on the producer from the real-time thread.
+class ForwardRoute {
+public:
+    using Frame = std::array<s16, 2>;
+    using Pull = std::function<std::size_t(s16*, std::size_t)>;
+
+    void Attach(Pull next) {
+        std::scoped_lock lock{mutex};
+        pull = std::move(next);
+    }
+
+    // Exclude Render while the emulation thread advances the FIFO read
+    // cursor. A repeat rewind also supersedes any pending forward preview.
+    std::unique_lock<std::mutex> BeginReverse() {
+        std::unique_lock lock{mutex};
+        if (waiting) {
+            waiting = false;
+            StartRamp();
+        }
+        return lock;
+    }
+
+    void Release(std::vector<Frame> pcm) {
+        std::scoped_lock lock{mutex};
+        pull = {};
+        history.swap(pcm);
+        cursor = 0;
+        waiting = true;
+        // Keep both edges inside even a very short recording. An empty
+        // history must never synthesize a tail from the last reverse frame.
+        clip_edge = std::min<std::size_t>(96, history.size() / 2);
+        StartRamp(static_cast<int>(clip_edge));
+    }
+
+    // Producer only, after Release and before AdoptForward. The callback
+    // may read history but never mutates its PCM. Keep the first 120 ms
+    // unmodified, so the handoff is immediate even on a slow restore.
+    void CoverShortRestore(bool stretch) {
+        constexpr std::size_t head = native_sample_rate * 120 / 1000;
+        constexpr std::size_t blend = 256;
+        constexpr std::size_t target = native_sample_rate * 4;
+        if (RewindDiagnostic::Enabled())
+            RewindDiagnostic::Emit('H', 0, history.data(), static_cast<unsigned int>(history.size()*4));
+        if (!stretch || history.size() >= target || history.size() <= head + 2048)
+            return;
+        soundtouch::SoundTouch scaler;
+        scaler.setChannels(2);
+        scaler.setSampleRate(native_sample_rate);
+        const auto count = history.size() - head;
+        const double tempo = std::max(0.20, static_cast<double>(count) / (target - head));
+        scaler.setTempo(tempo);
+        std::vector<soundtouch::SAMPLETYPE> input(count * 2);
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            const auto sample = history[head + i/2][i%2];
+            if constexpr (std::is_floating_point_v<soundtouch::SAMPLETYPE>)
+                input[i] = static_cast<float>(sample) / 32768.0f;
+            else
+                input[i] = sample;
+        }
+        scaler.putSamples(input.data(), static_cast<unsigned int>(count));
+        scaler.flush();
+        std::vector<soundtouch::SAMPLETYPE> output((target - head) * 2);
+        const auto frames = scaler.receiveSamples(output.data(), static_cast<unsigned int>(target-head));
+        if (frames <= count) return;
+        std::vector<Frame> expanded(history.begin(), history.begin()+head);
+        expanded.resize(head + frames);
+        for (std::size_t i = 0; i < frames; ++i) {
+            for (std::size_t ch = 0; ch < 2; ++ch) {
+                int value = static_cast<int>(output[i*2+ch]);
+                if constexpr (std::is_floating_point_v<soundtouch::SAMPLETYPE>)
+                    value = std::clamp(static_cast<int>(output[i*2+ch]*32768.0f), -32768, 32767);
+                if (i < blend) {
+                    const auto mix = static_cast<int>(i);
+                    value = (history[head+i][ch]*(256-mix) + value*mix)/256;
+                }
+                expanded[head+i][ch] = static_cast<s16>(value);
+            }
+        }
+        {
+            std::scoped_lock lock{mutex};
+            if (!waiting || cursor >= head) return;
+            history.swap(expanded);
+        }
+        if (RewindDiagnostic::Enabled())
+            RewindDiagnostic::Emit('E', 0, history.data(), static_cast<unsigned int>(history.size()*4));
+    }
+
+    // Called only by the pull function while Render owns the route lock.
+    bool CanCover(std::size_t frames) const {
+        return waiting && history.size() - cursor >= frames;
+    }
+
+    void Render(s16* dst, std::size_t frames) {
+        if (!frames) return;
+        std::unique_lock lock{mutex, std::try_to_lock};
+        if (!lock.owns_lock()) {
+            std::fill_n(dst, 2 * frames, 0);
+            return;
+        }
+        const auto live = pull ? pull(dst, frames) : 0;
+        if (waiting && live) {
+            RewindDiagnostic::Emit('L', live);
+            waiting = false;
+            StartRamp();
+        }
+        if (waiting) {
+            const float v = std::clamp(Settings::Volume(), 0.0f, 1.0f);
+            const float gain = v * v * v;
+            const bool fade = Settings::rewind_audio_fade.load();
+            const auto n = std::min(frames, history.size() - cursor);
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& f = history[cursor++];
+                const auto edge = std::min(clip_edge, history.size() - cursor);
+                const float scale = fade && clip_edge ?
+                    gain * static_cast<float>(edge) / static_cast<float>(clip_edge) : gain;
+                dst[2*i] = static_cast<s16>(f[0] * scale);
+                dst[2*i+1] = static_cast<s16>(f[1] * scale);
+            }
+            std::fill(dst + 2*n, dst + 2*frames, 0);
+        }
+        if (Settings::Volume() <= 0.0f) {
+            remaining = 0;
+            std::fill_n(dst, 2 * frames, 0);
+        }
+        for (std::size_t i = 0; i < frames && remaining; ++i) {
+            --remaining;
+            for (int c = 0; c < 2; ++c) {
+                auto& value = dst[2*i+c];
+                value = static_cast<s16>((origin[c]*remaining + value*(width-remaining)) / width);
+            }
+        }
+        last = {dst[2*frames-2],dst[2*frames-1]};
+    }
+
+private:
+    void StartRamp(int length = 96) {
+        origin = last;
+        width = length;
+        remaining = Settings::rewind_audio_fade.load() ? length : 0;
+    }
+    std::mutex mutex;
+    Pull pull;
+    std::vector<Frame> history;
+    std::size_t cursor = 0;
+    bool waiting = false;
+    std::size_t clip_edge = 0;
+    int width = 96;
+    int remaining = 0;
+    Frame origin{}, last{};
+};
 
 DspInterface::DspInterface(Core::System& system_) : system(system_) {}
 
@@ -34,13 +238,70 @@ void DspInterface::SetSink(AudioCore::SinkType sink_type, std::string_view audio
     // Dispose of the current sink first to avoid contention.
     sink.reset();
 
-    sink = AudioCore::GetSinkDetails(sink_type).create_sink(audio_device);
-    sink->SetCallback(
-        [this](s16* buffer, std::size_t num_frames) { OutputCallback(buffer, num_frames); });
+    if (RewindDiagnostic::Enabled()) {
+        sink = std::make_unique<RewindCaptureSink>();
+    } else {
+        if (RewindDiagnostic::VirtualOnly()) sink_type = SinkType::Null;
+        sink = AudioCore::GetSinkDetails(sink_type).create_sink(audio_device);
+    }
+    route = std::make_shared<ForwardRoute>();
+    route->Attach([this](s16* b, std::size_t n) { return OutputCallback(b, n); });
+    sink->SetCallback([path = route](s16* b, std::size_t n) { path->Render(b, n); });
     time_stretcher.SetOutputSampleRate(sink->GetNativeSampleRate());
     if (output_paused) {
         sink->SetPaused(true);
     }
+}
+
+std::unique_ptr<RewindHandoff> DspInterface::ReleaseForward(
+    std::vector<std::array<s16, 2>> pcm) {
+    std::scoped_lock lock{sink_mutex};
+    if (!sink || !route || sink->ImmediateSubmission()) {
+        RewindOutput(false);
+        return {};
+    }
+    auto pending = std::make_unique<RewindHandoff>();
+    route->Release(std::move(pcm));
+    route->CoverShortRestore(enable_time_stretching.load());
+    // No consumer can reach the old DSP now. A cancelled restore may hand
+    // this same DSP back to the sink, so drop both sources of stale audio.
+    fifo.Discard(fifo.Capacity());
+    time_stretcher.Clear();
+    rewind_output = false;
+    performing_time_stretching = false;
+    flushing_time_stretcher = false;
+    rewind_start.store(NoEdge);
+    rewind_end.store(NoEdge);
+    was_direct_rewind = false;
+    last_frame = {};
+    stretch_input_ramp = {};
+    stretch_output_ramp = {};
+    pending->route = std::move(route);
+    pending->sink = std::move(sink);
+    pending->paused = output_paused;
+    return pending;
+}
+
+void DspInterface::AdoptForward(std::unique_ptr<RewindHandoff> pending) {
+    std::scoped_lock lock{sink_mutex};
+    sink = std::move(pending->sink);
+    route = std::move(pending->route);
+    output_paused = pending->paused;
+    time_stretcher.SetOutputSampleRate(sink->GetNativeSampleRate());
+    route->Attach([this, priming = true](s16* b, std::size_t n) mutable -> std::size_t {
+        if (priming) {
+            const auto ready = fifo.Size();
+            // Do not strand a short live prefix followed by held samples.
+            // Keep its FIFO position until we can play a whole callback.
+            // Stretching must continue to ingest samples while priming.
+            if (!ready || (ready < n && n <= fifo.Capacity() && !enable_time_stretching &&
+                           !rewind_output && route->CanCover(n))) {
+                return 0;
+            }
+            priming = false;
+        }
+        return OutputCallback(b, n);
+    });
 }
 
 Sink& DspInterface::GetSink() {
@@ -121,6 +382,7 @@ void DspInterface::PushSamples(std::span<const std::array<s16, 2>> samples) {
         return;
     }
 
+    system.RewindAudio(samples.data(), samples.size()); // local change: rewind sound
     if (sink->ImmediateSubmission()) {
         sink->PushSamples(samples.data(), samples.size());
     } else {
@@ -133,6 +395,92 @@ void DspInterface::PushSamples(std::span<const std::array<s16, 2>> samples) {
             video_dumper->AddAudioSample(sample);
         }
     }
+}
+
+void DspInterface::RewindOutput(bool on) {
+    if (rewind_output.load() == on) {
+        return;
+    }
+    if (on) {
+        std::scoped_lock sink_lock{sink_mutex};
+        if (route && sink && !sink->ImmediateSubmission()) {
+            auto guard = route->BeginReverse();
+            // Queued forward PCM must neither play nor consume the reverse budget.
+            fifo.Discard(fifo.Capacity());
+            fifo_low_fill = std::numeric_limits<std::size_t>::max();
+            backlog_window_frames = 0;
+            flushing_time_stretcher = false;
+            performing_time_stretching = false;
+            rewind_end.store(NoEdge);
+            rewind_start.store(fifo.WritePosition());
+            rewind_output = true;
+            return;
+        }
+        rewind_end.store(NoEdge);
+        rewind_start.store(fifo.WritePosition());
+    } else {
+        rewind_end.store(fifo.WritePosition());
+    }
+    rewind_output = on;
+}
+
+// Consume only real FIFO frames. Empty callbacks must not advance a fade.
+void DspInterface::FadeRewind(s16* samples, std::size_t count, std::size_t position) {
+    constexpr std::size_t width = 96;
+    const auto start = rewind_start.load();
+    const auto end = rewind_end.load();
+    if (start == NoEdge || count == 0) {
+        return;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto frame = position + i;
+        if (frame < start) {
+            continue;
+        }
+        if (frame == start) {
+            for (int ch = 0; ch < 2; ++ch) {
+                fade_origin[ch] = i ? samples[2 * (i - 1) + ch] : last_frame[ch];
+            }
+        }
+        if (end != NoEdge && frame >= end + width) {
+            auto expected = start;
+            rewind_start.compare_exchange_strong(expected, NoEdge);
+            break;
+        }
+        for (int ch = 0; ch < 2; ++ch) {
+            auto& sample = samples[2 * i + ch];
+            if (frame >= end) {
+                sample = static_cast<s16>(sample * static_cast<int>(frame - end + 1) / 96);
+            } else {
+                if (frame - start < width) {
+                    const int gain = static_cast<int>(frame - start + 1);
+                    sample = static_cast<s16>((fade_origin[ch] * (96 - gain) + sample * gain) / 96);
+                }
+                if (end - frame <= width) {
+                    sample = static_cast<s16>(sample * static_cast<int>(end - frame - 1) / 96);
+                }
+            }
+        }
+    }
+}
+
+void DspInterface::RewindPush(std::span<const std::array<s16, 2>> samples) {
+    if (!sink) {
+        return;
+    }
+    if (sink->ImmediateSubmission()) {
+        sink->PushSamples(samples.data(), samples.size());
+    } else {
+        fifo.Push(samples.data(), samples.size());
+    }
+}
+
+std::size_t DspInterface::RewindFifoFill() const {
+    return fifo.Size();
+}
+
+bool DspInterface::RewindUsesFifo() const {
+    return sink && !sink->ImmediateSubmission();
 }
 
 void DspInterface::DrainFifoBacklog(std::size_t num_frames) {
@@ -150,14 +498,14 @@ void DspInterface::DrainFifoBacklog(std::size_t num_frames) {
     }
     if (fifo_low_fill > 2 * kept_frames) {
         const std::size_t excess = fifo_low_fill - kept_frames;
-        fifo.Pop(excess);
+        fifo.Discard(excess);
         LOG_DEBUG(Audio, "Dropped {} frames of audio backlog", excess);
     }
     fifo_low_fill = std::numeric_limits<std::size_t>::max();
     backlog_window_frames = 0;
 }
 
-void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
+std::size_t DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
     // Determine if we should stretch based on the current emulation speed.
     // TODO: Only activate audio stretching when emulation speed goes below 95% threshold
     //       (see #2487) -OS
@@ -165,13 +513,38 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
         // If we just stopped stretching, flush the stretcher before returning to normal output.
         flushing_time_stretcher = true;
     }
-    performing_time_stretching = enable_time_stretching.load();
+    const bool fade = Settings::rewind_audio_fade.load();
+    if (!fade) {
+        stretch_input_ramp.remaining = 0;
+        stretch_output_ramp.remaining = 0;
+        was_direct_rewind = false;
+    }
+    const bool stretching = enable_time_stretching.load();
+    const bool direct_rewind = rewind_output.load();
+    performing_time_stretching = stretching && !direct_rewind;
 
     std::size_t frames_written = 0;
     if (performing_time_stretching) {
-        const std::vector<s16> in{fifo.Pop()};
-        const std::size_t num_in{in.size() / 2};
+        const auto position = fifo.ReadPosition();
+        auto& in = stretch_pcm;
+        const auto num_in = fifo.Pop(in.data(), fifo.Capacity());
+        // The stretched input and its delayed output have separate splice points.
+        // Carry each ramp across callbacks, advancing only on actual samples.
+        if (was_direct_rewind) {
+            stretch_input_ramp.Start(last_stretch_input);
+            stretch_output_ramp.Start(last_frame);
+        }
+        if (fade) {
+            FadeRewind(in.data(), num_in, position);
+            stretch_input_ramp.Apply(in.data(), num_in);
+        }
+        if (num_in) {
+            last_stretch_input = {in[2 * num_in - 2], in[2 * num_in - 1]};
+        }
         frames_written = time_stretcher.Process(in.data(), num_in, buffer, num_frames);
+        if (fade) {
+            stretch_output_ramp.Apply(buffer, frames_written);
+        }
     } else {
         if (flushing_time_stretcher) {
             time_stretcher.Flush();
@@ -182,10 +555,19 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
             // so that they do not bleed into the next time the stretcher is enabled.
             time_stretcher.Clear();
         }
-        frames_written += fifo.Pop(buffer, num_frames - frames_written);
-        DrainFifoBacklog(num_frames);
+        const auto position = fifo.ReadPosition();
+        // A stretcher flush may already have written the beginning of this stereo buffer.
+        const auto copied = fifo.Pop(buffer + 2 * frames_written, num_frames - frames_written);
+        if (fade && frames_written == 0) {
+            FadeRewind(buffer, copied, position);
+        }
+        frames_written += copied;
+        if (!rewind_output) {
+            DrainFifoBacklog(num_frames);
+        }
     }
 
+    was_direct_rewind = fade && direct_rewind && stretching;
     if (frames_written > 0) {
         std::memcpy(&last_frame[0], buffer + 2 * (frames_written - 1), 2 * sizeof(s16));
     }
@@ -205,6 +587,7 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
             buffer[i * 2 + 1] = static_cast<s16>(buffer[i * 2 + 1] * volume_scale_factor);
         }
     }
+    return frames_written;
 }
 
 } // namespace AudioCore

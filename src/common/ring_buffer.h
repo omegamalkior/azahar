@@ -92,6 +92,19 @@ public:
         return out;
     }
 
+    // Consumer only. Advance to the observed write position without
+    // reading samples that will never be played.
+    std::size_t Discard(std::size_t max_slots) {
+        const auto first = m_read_index.load();
+        const auto n = std::min(max_slots, m_write_index.load() - first);
+        m_read_index.store(first + n);
+        return n;
+    }
+
+    // Positions count stereo frames for the DSP queue.
+    std::size_t ReadPosition() const { return m_read_index.load(); }
+    std::size_t WritePosition() const { return m_write_index.load(); }
+
     /// @returns Number of slots used
     [[nodiscard]] std::size_t Size() const {
         return m_write_index.load() - m_read_index.load();

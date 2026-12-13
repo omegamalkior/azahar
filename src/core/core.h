@@ -433,6 +433,7 @@ public:
     /// Loads a state written by SerializeRaw.
     void DeserializeRaw(const u8* data, std::size_t size);
     /// Set by the frontend while the Rewind hotkey is held.
+    void RewindAudio(const std::array<s16, 2>* samples, std::size_t count);
     void SetRewindHeld(bool held) {
         rewind_held = held;
     }

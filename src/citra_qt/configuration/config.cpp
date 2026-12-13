@@ -12,6 +12,7 @@
 #include "citra_qt/setting_qkeys.h"
 #include "common/file_util.h"
 #include "common/settings.h"
+#include "common/rewind_preferences.h"
 #include "core/hle/service/service.h"
 #include "input_common/main.h"
 #include "input_common/udp/client.h"
@@ -497,6 +498,13 @@ void QtConfig::ReadCoreValues() {
         ReadBasicSetting(Settings::values.use_cpu_jit);
         ReadBasicSetting(Settings::values.use_fastinterp);
         ReadBasicSetting(Settings::values.rewind_enabled);
+        Settings::rewind_indicator = ReadSetting(QStringLiteral("rewind_indicator"), true).toBool();
+        const auto& fade_key = QStringLiteral("rewind_audio_fade");
+        Settings::rewind_audio_fade_explicit =
+            qt_config->contains(fade_key) &&
+            !qt_config->value(fade_key + QStringLiteral("/default"), false).toBool();
+        Settings::rewind_audio_fade =
+            ReadSetting(fade_key, Settings::RewindAudioFadeDefault).toBool();
         ReadBasicSetting(Settings::values.rewind_interval_ms);
         ReadBasicSetting(Settings::values.rewind_memory_mb);
         ReadBasicSetting(Settings::values.rewind_max_seconds);
@@ -1108,6 +1116,12 @@ void QtConfig::SaveCoreValues() {
         WriteBasicSetting(Settings::values.use_cpu_jit);
         WriteBasicSetting(Settings::values.use_fastinterp);
         WriteBasicSetting(Settings::values.rewind_enabled);
+        WriteSetting(QStringLiteral("rewind_indicator"), Settings::rewind_indicator.load(), true);
+        if (Settings::rewind_audio_fade_explicit) {
+            const auto& fade_key = QStringLiteral("rewind_audio_fade");
+            WriteSetting(fade_key, Settings::rewind_audio_fade.load());
+            WriteSetting(fade_key + QStringLiteral("/default"), false);
+        }
         WriteBasicSetting(Settings::values.rewind_interval_ms);
         WriteBasicSetting(Settings::values.rewind_memory_mb);
         WriteBasicSetting(Settings::values.rewind_max_seconds);

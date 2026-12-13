@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include <iostream>
+#include "common/rewind_diagnostic.h"
 #include <memory>
 #include <thread>
 #include "common/param_package.h"
@@ -32,6 +33,12 @@ static std::unique_ptr<CemuhookUDP::State> udp;
 static std::unique_ptr<SDL::State> sdl;
 
 void Init() {
+    if (RewindDiagnostic::VirtualOnly()) {
+        keyboard = std::make_shared<Keyboard>();
+        Input::RegisterFactory<Input::ButtonDevice>("keyboard", keyboard);
+        Input::RegisterFactory<Input::AnalogDevice>("analog_from_button", std::make_shared<AnalogFromButton>());
+        return;
+    }
 #ifdef ENABLE_GCADAPTER
     gcadapter = std::make_shared<GCAdapter::Adapter>();
     gcbuttons = std::make_shared<GCButtonFactory>(gcadapter);
@@ -202,6 +209,7 @@ std::string GenerateAnalogParamFromKeys(int key_up, int key_down, int key_left, 
 
 Common::ParamPackage GetControllerButtonBinds(const Common::ParamPackage& params, int button) {
     [[maybe_unused]] const auto native_button{static_cast<Settings::NativeButton::Values>(button)};
+    if (RewindDiagnostic::VirtualOnly()) return {};
     const auto engine{params.Get("engine", "")};
 #ifdef HAVE_SDL2
     if (engine == "sdl") {
@@ -219,6 +227,7 @@ Common::ParamPackage GetControllerButtonBinds(const Common::ParamPackage& params
 
 Common::ParamPackage GetControllerAnalogBinds(const Common::ParamPackage& params, int analog) {
     [[maybe_unused]] const auto native_analog{static_cast<Settings::NativeAnalog::Values>(analog)};
+    if (RewindDiagnostic::VirtualOnly()) return {};
     const auto engine{params.Get("engine", "")};
 #ifdef HAVE_SDL2
     if (engine == "sdl") {
@@ -244,6 +253,7 @@ void ReloadInputDevices() {
 BatteryState GetSystemBatteryState() {
 #ifdef HAVE_SDL2
     BatteryState new_state{};
+    if (RewindDiagnostic::VirtualOnly()) return {};
     sdl->GetSystemBatteryState(new_state.percentage, new_state.charging);
     return new_state;
 #else
@@ -254,6 +264,7 @@ BatteryState GetSystemBatteryState() {
 namespace Polling {
 
 std::vector<std::unique_ptr<DevicePoller>> GetPollers(DeviceType type) {
+    if (RewindDiagnostic::VirtualOnly()) return {};
     std::vector<std::unique_ptr<DevicePoller>> pollers;
 
 #ifdef HAVE_SDL2

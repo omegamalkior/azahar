@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <chrono>
+#include "common/rewind_diagnostic.h"
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/regex.hpp>
 
@@ -171,6 +172,14 @@ public:
             return;
         }
 
+        if (RewindDiagnostic::VirtualOnly()) {
+            const auto line = FormatLogMessage(entry).append(1, '\n');
+            if (bytes_written + line.size() > (4u<<20) ||
+                file->WriteString(line) != line.size() || !file->Flush())
+                std::_Exit(75);
+            bytes_written += line.size();
+            return;
+        }
         bytes_written += file->WriteString(FormatLogMessage(entry).append(1, '\n'));
 
         using namespace Common::Literals;

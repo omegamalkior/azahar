@@ -17,6 +17,7 @@
 #include <QIcon>
 #include <QLabel>
 #include <QMessageBox>
+#include "common/rewind_diagnostic.h"
 #include <QPalette>
 #include <QSysInfo>
 #include <QtConcurrent/QtConcurrentMap>
@@ -446,7 +447,7 @@ GMainWindow::GMainWindow(Core::System& system_)
     UpdateUITheme();
 
 #ifdef ENABLE_DISCORD_RPC
-    SetDiscordEnabled(UISettings::values.enable_discord_presence.GetValue());
+    SetDiscordEnabled(!RewindDiagnostic::VirtualOnly() && UISettings::values.enable_discord_presence.GetValue());
     discord_rpc->Update(false);
 #endif
 
@@ -532,7 +533,7 @@ GMainWindow::GMainWindow(Core::System& system_)
 #endif
 
 #ifdef ENABLE_QT_UPDATE_CHECKER
-    if (UISettings::values.check_for_update_on_start) {
+    if (!RewindDiagnostic::VirtualOnly() && UISettings::values.check_for_update_on_start) {
         update_future = QtConcurrent::run([]() -> QString {
             const std::optional<std::string> latest_release_tag =
                 UpdateChecker::GetLatestRelease(ShouldCheckForPrereleaseUpdates());
@@ -1751,6 +1752,7 @@ static void ReleaseWakeLockLinux(const QDBusObjectPath& lock) {
 #endif // __unix__
 
 void GMainWindow::PreventOSSleep() {
+    if (RewindDiagnostic::VirtualOnly()) return;
 #ifdef _WIN32
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
 #elif defined(HAVE_SDL2)
@@ -1765,6 +1767,7 @@ void GMainWindow::PreventOSSleep() {
 }
 
 void GMainWindow::AllowOSSleep() {
+    if (RewindDiagnostic::VirtualOnly()) return;
 #ifdef _WIN32
     SetThreadExecutionState(ES_CONTINUOUS);
 #elif defined(HAVE_SDL2)
@@ -3458,7 +3461,7 @@ void GMainWindow::OnConfigure() {
         }
 #ifdef ENABLE_DISCORD_RPC
         if (UISettings::values.enable_discord_presence.GetValue() != old_discord_presence) {
-            SetDiscordEnabled(UISettings::values.enable_discord_presence.GetValue());
+            SetDiscordEnabled(!RewindDiagnostic::VirtualOnly() && UISettings::values.enable_discord_presence.GetValue());
             discord_rpc->Update(system.IsPoweredOn());
         }
 #endif
@@ -5227,7 +5230,7 @@ int LaunchQtFrontend(int argc, char* argv[]) {
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
                      &GMainWindow::OnAppFocusStateChanged);
 
-    // Process any pending events before executing the app (prevents freeze-on–boot on macOS)
+    // Process any pending events before executing the app (prevents freeze-onÃ¢â‚¬â€œboot on macOS)
     app.processEvents();
 
     int result = app.exec();

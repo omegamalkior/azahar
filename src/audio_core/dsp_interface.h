@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <functional>
+#include <vector>
+#include "audio_core/sink.h"
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -27,6 +30,13 @@ namespace AudioCore {
 
 class Sink;
 enum class SinkType : u32;
+
+class ForwardRoute;
+struct RewindHandoff {
+    std::shared_ptr<ForwardRoute> route;
+    std::unique_ptr<Sink> sink;
+    bool paused = false;
+};
 
 class DspInterface {
 public:
@@ -129,13 +139,22 @@ public:
      */
     void OutputCsndFrame(const StereoFrame16& frame);
 
+    // Local change (2026-12-11): rewind sound. While rewind output is on, the samples pushed here
+    // go straight to the output (no time stretching, no backlog trimming).
+    void RewindOutput(bool on);
+    std::unique_ptr<RewindHandoff> ReleaseForward(std::vector<std::array<s16, 2>> pcm);
+    void AdoptForward(std::unique_ptr<RewindHandoff> handoff);
+    void RewindPush(std::span<const std::array<s16, 2>> samples);
+    std::size_t RewindFifoFill() const;
+    bool RewindUsesFifo() const;
+
 protected:
     void OutputFrame(StereoFrame16 frame);
     void OutputSample(std::array<s16, 2> sample);
 
 private:
     void FlushResidualStretcherAudio();
-    void OutputCallback(s16* buffer, std::size_t num_frames);
+    std::size_t OutputCallback(s16* buffer, std::size_t num_frames);
     void DrainFifoBacklog(std::size_t num_frames);
     void MixCsnd(std::span<std::array<s16, 2>> samples);
     void PushSamples(std::span<const std::array<s16, 2>> samples);
@@ -145,12 +164,44 @@ private:
     std::atomic<bool> enable_time_stretching = false;
     std::atomic<bool> performing_time_stretching = false;
     std::atomic<bool> flushing_time_stretcher = false;
-    Common::RingBuffer<s16, 0x2000, 2> fifo;
+    std::atomic<bool> rewind_output = false;
+    // Private experiment for direct FIFO and SoundTouch transitions.
+    struct RewindRamp {
+        std::array<s16, 2> origin{};
+        int remaining = 0;
+        void Start(const std::array<s16, 2>& from) {
+            origin = from;
+            remaining = 96;
+        }
+        void Apply(s16* pcm, std::size_t frames) {
+            for (std::size_t i = 0; i < frames && remaining > 0; ++i) {
+                --remaining;
+                for (int channel = 0; channel < 2; ++channel) {
+                    auto& sample = pcm[2 * i + channel];
+                    sample = static_cast<s16>((origin[channel] * remaining +
+                                               sample * (96 - remaining)) / 96);
+                }
+            }
+        }
+    };
+    RewindRamp stretch_input_ramp, stretch_output_ramp;
+    std::array<s16, 2> last_stretch_input{};
+    bool was_direct_rewind = false;
+    static constexpr std::size_t NoEdge = std::numeric_limits<std::size_t>::max();
+    std::atomic_size_t rewind_start{NoEdge}, rewind_end{NoEdge};
+    std::array<s16, 2> fade_origin{};
+    void FadeRewind(s16* samples, std::size_t count, std::size_t position);
+
+    static constexpr std::size_t FifoFrames = 0x2000;
+    // Callback-owned scratch. Only the populated prefix is passed to SoundTouch.
+    std::array<s16, FifoFrames * 2> stretch_pcm;
+    Common::RingBuffer<s16, FifoFrames, 2> fifo;
     std::array<s16, 2> last_frame{};
     std::size_t fifo_low_fill = std::numeric_limits<std::size_t>::max();
     std::size_t backlog_window_frames = 0;
     TimeStretcher time_stretcher;
     std::mutex sink_mutex;
+    std::shared_ptr<ForwardRoute> route;
     std::unique_ptr<Sink> sink;
     bool output_paused = false;
 

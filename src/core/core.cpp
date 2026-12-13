@@ -366,6 +366,9 @@ void System::ProcessPendingWork(WorkPoint point) {
 }
 
 void System::ProcessPendingWorkUntil(std::chrono::steady_clock::time_point deadline) {
+    if (rewind && save_state_request_status == SaveStateStatus::NONE) {
+        deadline = rewind->SnapshotWaitDeadline(deadline);
+    }
     do {
         ProcessPendingWork(WorkPoint::FrameLimiterWait);
     } while (pending_work_event.WaitUntil(deadline));

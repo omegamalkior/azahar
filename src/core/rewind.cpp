@@ -137,7 +137,9 @@ Rewind::~Rewind() {
 
 void Rewind::WorkerLoop() {
 #ifdef _WIN32
-    // Compression must never take CPU time from the emulation thread.
+    // Keep compression low priority unless uncompressed data starts
+    // displacing history. Use hysteresis to avoid toggling on every frame.
+    bool catching_up = false;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 #endif
     for (;;) {
@@ -148,6 +150,15 @@ void Rewind::WorkerLoop() {
             if (stop_worker && jobs.empty()) {
                 return;
             }
+#ifdef _WIN32
+            const bool backlog = PerfStats::vblank_rate_multiplier.load() == 2 &&
+                                 jobs.size() >= (catching_up ? 3u : 8u);
+            if (backlog != catching_up) {
+                catching_up = backlog;
+                SetThreadPriority(GetCurrentThread(), backlog ? THREAD_PRIORITY_NORMAL
+                                                            : THREAD_PRIORITY_LOWEST);
+            }
+#endif
             job = std::move(jobs.front());
             jobs.pop_front();
             busy = true;
@@ -207,7 +218,29 @@ void Rewind::Clear(bool free_memory) {
     }
 }
 
+// A 120 Hz frame has only 8.36 ms. Use the tail of the existing limiter
+// wait for a due snapshot. Serialize only after returning to the normal
+// CPU slice boundary. The limiter carries unused sleep into the next frame.
+Clock::time_point Rewind::SnapshotWaitDeadline(Clock::time_point deadline) {
+    snapshot_deadline = {};
+    if (PerfStats::vblank_rate_multiplier.load() != 2 || rewinding || held_request ||
+        !Settings::values.rewind_enabled.GetValue() || Settings::GetFrameLimit() != 100 ||
+        !shadow || !system.perf_stats ||
+        system.perf_stats->GetGameFrameCount() == last_frame_count) {
+        return deadline;
+    }
+    const auto interval =
+        std::chrono::milliseconds(std::max<u32>(100, Settings::values.rewind_interval_ms.GetValue()));
+    if (deadline - last_snapshot < interval) {
+        return deadline;
+    }
+    snapshot_deadline = deadline;
+    return deadline - std::chrono::microseconds(6000);
+}
+
 bool Rewind::Tick() {
+    const auto scheduled = snapshot_deadline;
+    snapshot_deadline = {};
     const auto now = Clock::now();
     if (!system.perf_stats) {
         return false;
@@ -311,8 +344,9 @@ bool Rewind::Tick() {
 
     const auto interval =
         std::chrono::milliseconds(std::max<u32>(100, Settings::values.rewind_interval_ms.GetValue()));
-    if (new_frame && now - last_snapshot >= interval) {
-        last_snapshot = now;
+    const auto due = std::max(now, scheduled);
+    if (new_frame && due - last_snapshot >= interval) {
+        last_snapshot = due;
         TakeSnapshot(now);
     }
     return false;

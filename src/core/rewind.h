@@ -158,6 +158,9 @@ private:
     std::vector<std::vector<u8>> buffer_pool; // touched buffers returned by the worker (guarded by queue_mutex)
 
     std::chrono::steady_clock::time_point last_snapshot{};
+    std::chrono::steady_clock::time_point snapshot_deadline{};
+    std::chrono::steady_clock::time_point SnapshotWaitDeadline(
+        std::chrono::steady_clock::time_point deadline);
     std::chrono::steady_clock::time_point last_step{};
     u64 last_frame_count = 0;
     u64 frame_at_load = 0;

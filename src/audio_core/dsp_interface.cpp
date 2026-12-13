@@ -112,21 +112,26 @@ public:
     }
 
     // Producer only, after Release and before AdoptForward. The callback
-    // may read history but never mutates its PCM. Keep the first 120 ms
+    // may read history but never mutates its PCM. Keep up to the first 120 ms
     // unmodified, so the handoff is immediate even on a slow restore.
     void CoverShortRestore(bool stretch) {
-        constexpr std::size_t head = native_sample_rate * 120 / 1000;
+        const auto head = std::min<std::size_t>(native_sample_rate * 120 / 1000, history.size() / 3);
         constexpr std::size_t blend = 256;
         constexpr std::size_t target = native_sample_rate * 4;
         if (RewindDiagnostic::Enabled())
             RewindDiagnostic::Emit('H', 0, history.data(), static_cast<unsigned int>(history.size()*4));
-        if (!stretch || history.size() >= target || history.size() <= head + 2048)
+        if (!stretch || history.size() >= target || history.size() < 1536)
             return;
         soundtouch::SoundTouch scaler;
         scaler.setChannels(2);
         scaler.setSampleRate(native_sample_rate);
         const auto count = history.size() - head;
-        const double tempo = std::max(0.20, static_cast<double>(count) / (target - head));
+        // Short taps can leave less than 300 ms of PCM. At the old 0.20
+        // tempo floor the clip ran out before the restored DSP was ready.
+        // Feed forward lookahead instead of letting flush pad short clips
+        // with zeros. Cap expansion and blend any wrapped audio in advance.
+        const bool brief = count * 5 < target - head;
+        const double tempo = std::max(0.05, static_cast<double>(count) / (target - head));
         scaler.setTempo(tempo);
         std::vector<soundtouch::SAMPLETYPE> input(count * 2);
         for (std::size_t i = 0; i < input.size(); ++i) {
@@ -136,7 +141,26 @@ public:
             else
                 input[i] = sample;
         }
-        scaler.putSamples(input.data(), static_cast<unsigned int>(count));
+        if (brief) {
+            const auto needed = static_cast<std::size_t>((target - head) * tempo) + 8192;
+            input.reserve(needed * 2);
+            while (input.size() / 2 < needed) {
+                const auto tail = input.size() / 2 - blend;
+                for (std::size_t i = 0; i < blend; ++i) {
+                    for (std::size_t ch = 0; ch < 2; ++ch) {
+                        auto& sample = input[(tail + i) * 2 + ch];
+                        const float weight = static_cast<float>(i + 1) / blend;
+                        sample = static_cast<soundtouch::SAMPLETYPE>(
+                            sample * (1.0f - weight) + input[i * 2 + ch] * weight);
+                    }
+                }
+                const auto frames = std::min(count - blend, needed - input.size() / 2);
+                const auto offset = input.size();
+                input.resize(offset + 2 * frames);
+                std::copy_n(input.begin() + 2 * blend, 2 * frames, input.begin() + offset);
+            }
+        }
+        scaler.putSamples(input.data(), static_cast<unsigned int>(input.size() / 2));
         scaler.flush();
         std::vector<soundtouch::SAMPLETYPE> output((target - head) * 2);
         const auto frames = scaler.receiveSamples(output.data(), static_cast<unsigned int>(target-head));

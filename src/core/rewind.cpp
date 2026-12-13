@@ -950,18 +950,14 @@ void Rewind::OnVideoFrame(const u8* pixels, u32 width, u32 height) {
         video.push_back(vf);
     }
     Enqueue([this, vf] {
+        // The single encoder owns the only write after publication. Let
+        // rewind read the original pixels until the compressed copy is ready.
         std::vector<u8> raw, planes;
-        {
-            std::scoped_lock lock{entries_mutex};
-            if (vf->encoded) {
-                return;
-            }
-            raw = std::move(vf->data);
-        }
-        EncodeFrame(raw.data(), vf->width, vf->height, planes);
+        EncodeFrame(vf->data.data(), vf->width, vf->height, planes);
         auto z = Common::Compression::CompressDataZSTD(planes, 1);
         {
             std::scoped_lock lock{entries_mutex};
+            raw = std::move(vf->data);
             // Still in the list? (the byte count only tracks listed frames)
             const bool listed =
                 std::find(video.begin(), video.end(), vf) != video.end();
@@ -982,6 +978,7 @@ void Rewind::OnVideoFrame(const u8* pixels, u32 width, u32 height) {
 bool Rewind::ShowVideoAt(double pos) {
     const bool indicator = !finishing && Settings::rewind_indicator.load();
     std::shared_ptr<VideoFrame> vf;
+    bool compressed;
     {
         std::scoped_lock lock{entries_mutex};
         // Newest frame at or before `pos`.
@@ -994,41 +991,28 @@ bool Rewind::ShowVideoAt(double pos) {
         } else {
             --it;
         }
-        // A short toggle can arrive while the newest capture is still encoding.
-        // Start on the nearest ready frame and keep both clocks at that point.
-        const auto requested = it;
-        while (!(*it)->encoded && it != video.begin()) {
-            --it;
-        }
-        if (!(*it)->encoded) {
-            // If the requested frame is still pending at release, strip the
-            // label from the last displayed frame before waiting for restore.
-            if (!shown || shown_indicator == indicator) {
-                return true;
-            }
-            it = std::find_if(video.begin(), video.end(),
-                              [this](const auto& f) { return f.get() == shown; });
-            if (it == video.end()) {
-                return true;
-            }
-        }
         vf = *it;
-        if (it != requested && !shown && !finishing) {
-            play_pos = std::max(vf->t, entries.empty() ? 0.0 : entries.front()->t);
-        }
         // Release and preference changes must redraw even at the history floor.
         if (vf.get() == shown && shown_indicator == indicator) {
             return true;
         }
+        // Copy under the same lock used to swap in the compressed data.
+        // Skipping pending frames would jump back by the encoder backlog.
+        compressed = vf->encoded;
+        if (!compressed) {
+            show_buf = vf->data;
+        }
     }
-    const auto planes = Common::Compression::DecompressDataZSTD(vf->data);
-    const std::size_t need =
-        std::size_t(vf->width) * vf->height + std::size_t(vf->width / 2) * (vf->height / 2) * 2;
-    if (planes.size() < need) {
-        return false;
+    if (compressed) {
+        const auto planes = Common::Compression::DecompressDataZSTD(vf->data);
+        const std::size_t need =
+            std::size_t(vf->width) * vf->height + std::size_t(vf->width / 2) * (vf->height / 2) * 2;
+        if (planes.size() < need) {
+            return false;
+        }
+        show_buf.resize(std::size_t(vf->width) * vf->height * 4);
+        DecodeFrame(planes.data(), vf->width, vf->height, decode_buf, show_buf.data());
     }
-    show_buf.resize(std::size_t(vf->width) * vf->height * 4);
-    DecodeFrame(planes.data(), vf->width, vf->height, decode_buf, show_buf.data());
     const bool changed_frame = shown != vf.get();
     shown = vf.get();
     shown_indicator = indicator;

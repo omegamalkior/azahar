@@ -37,19 +37,19 @@ void EncodeX24S8Shadow(u8 stencil, u8* bytes) {
 } // Anonymous namespace
 
 Framebuffer::Framebuffer(Memory::MemorySystem& memory_, const Pica::FramebufferRegs& regs_)
-    : memory{memory_}, regs{regs_} {}
+    : memory{memory_}, regs{regs_}, color_addr{}, depth_addr{} {}
 
 Framebuffer::~Framebuffer() = default;
 
 void Framebuffer::Bind() {
     PAddr addr = regs.framebuffer.GetColorBufferPhysicalAddress();
-    if (color_addr != addr) [[unlikely]] {
+    if (!color_buffer || color_addr != addr) [[unlikely]] {
         color_addr = addr;
         color_buffer = memory.GetPhysicalPointer(color_addr);
     }
 
     addr = regs.framebuffer.GetDepthBufferPhysicalAddress();
-    if (depth_addr != addr) [[unlikely]] {
+    if (!depth_buffer || depth_addr != addr) [[unlikely]] {
         depth_addr = addr;
         depth_buffer = memory.GetPhysicalPointer(depth_addr);
     }

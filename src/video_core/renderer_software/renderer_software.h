@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include "video_core/renderer_base.h"
 #include "video_core/renderer_software/sw_rasterizer.h"
 
@@ -14,8 +16,8 @@ class System;
 namespace SwRenderer {
 
 struct ScreenInfo {
-    u32 width;
-    u32 height;
+    u32 width{};
+    u32 height{};
     std::vector<u8> pixels;
 };
 
@@ -29,10 +31,13 @@ public:
         return &rasterizer;
     }
 
-    [[nodiscard]] const ScreenInfo& Screen(VideoCore::ScreenId id) const noexcept {
+    [[nodiscard]] ScreenInfo Screen(VideoCore::ScreenId id) const {
+        std::scoped_lock lock{screen_mutex};
         return screen_infos[static_cast<u32>(id)];
     }
 
+    void SetRewindCapture(RewindFrameSink sink, u32 max_height, u32 every) override;
+    bool ShowRewindFrame(const u8* pixels, u32 width, u32 height) override;
     void SwapBuffers() override;
     void TryPresent(int timeout_ms, bool is_secondary) override {}
 
@@ -44,7 +49,16 @@ private:
     Memory::MemorySystem& memory;
     Pica::PicaCore& pica;
     RasterizerSoftware rasterizer;
+    // ScreenInfo uses the rotated 3DS axes. Qt presents a snapshot while
+    // the emulation thread prepares the next pair without holding the lock.
+    mutable std::mutex screen_mutex;
     std::array<ScreenInfo, 3> screen_infos{};
+    std::array<ScreenInfo, 3> back{};
+    RewindFrameSink capture;
+    std::vector<u8> rewind_pixels;
+    u32 capture_interval{};
+    u32 capture_counter{};
+    u32 capture_height{};
 };
 
 } // namespace SwRenderer

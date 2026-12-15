@@ -231,7 +231,9 @@ Clock::time_point Rewind::SnapshotWaitDeadline(Clock::time_point deadline) {
     }
     const auto interval =
         std::chrono::milliseconds(std::max<u32>(100, Settings::values.rewind_interval_ms.GetValue()));
-    if (deadline - last_snapshot < interval) {
+    if (deadline - last_snapshot < interval ||
+        (!entries.empty() && play_time >= entries.back()->t &&
+         play_time - entries.back()->t < std::chrono::duration<double>(interval).count() / 2)) {
         return deadline;
     }
     snapshot_deadline = deadline;
@@ -290,6 +292,18 @@ bool Rewind::Tick() {
     }
 
     if (held && !rewinding) {
+        // An async IPC completes on an emulated thread wakeup. Freezing the
+        // guest here would leave LoadEntry waiting for that wakeup forever.
+        if (system.Kernel().AreAsyncOperationsPending()) {
+            if (RewindDiagnostic::Enabled()) {
+                static thread_local u64 deferred_frame = ~u64{0};
+                if (deferred_frame != frame) {
+                    deferred_frame = frame;
+                    RewindDiagnostic::Emit('W', frame);
+                }
+            }
+            return false;
+        }
         bool have_video = false;
         {
             std::scoped_lock lock{entries_mutex};
@@ -345,7 +359,12 @@ bool Rewind::Tick() {
     const auto interval =
         std::chrono::milliseconds(std::max<u32>(100, Settings::values.rewind_interval_ms.GetValue()));
     const auto due = std::max(now, scheduled);
-    if (new_frame && due - last_snapshot >= interval) {
+    // At severe slowdown a wall-clock interval can contain only a handful
+    // of frames. Keep at most two snapshots per configured game interval,
+    // retaining the usual cadence at normal speed and during fast-forward.
+    if (new_frame && due - last_snapshot >= interval &&
+        (entries.empty() || play_time < entries.back()->t ||
+         play_time - entries.back()->t >= std::chrono::duration<double>(interval).count() / 2)) {
         last_snapshot = due;
         TakeSnapshot(now);
     }
@@ -533,7 +552,6 @@ void Rewind::EnforceLimits() {
         << 20;
     const auto max_age =
         std::chrono::seconds(std::max<u32>(2, Settings::values.rewind_max_seconds.GetValue()));
-    const auto now = Clock::now();
     std::scoped_lock lock{entries_mutex};
     // The video gets up to 60 % of the cap, the snapshots the rest.
     const std::size_t video_cap = cap / 10 * 6;
@@ -547,7 +565,9 @@ void Rewind::EnforceLimits() {
     for (const auto& e : entries) {
         total += e->Bytes();
     }
-    while (entries.size() > 1 && (total > snap_cap || now - entries.front()->time > max_age)) {
+    // Restoring or pausing advances wall time while game history stands still.
+    // Expire snapshots on the same timeline as the recorded video.
+    while (entries.size() > 1 && (total > snap_cap || entries.front()->t < oldest_t)) {
         total -= entries.front()->Bytes();
         entries.pop_front();
     }
@@ -573,7 +593,33 @@ bool Rewind::LoadEntry(std::size_t index) {
         return false;
     }
     index = std::min(index, entries.size() - 1);
-    WaitIdle();
+    // Only an in-flight encoder can hold a moved-out archive or undo buffer.
+    // Keep waiting work in FIFO order, but read the available raw snapshots
+    // before spending time compressing them. The worker is the only consumer.
+    std::unique_lock queue_lock{queue_mutex};
+    if (busy) {
+        decltype(jobs) pending;
+        pending.swap(jobs);
+#ifdef _WIN32
+        const auto handle = worker.native_handle();
+        const auto priority = GetThreadPriority(handle);
+        const bool raised = priority < THREAD_PRIORITY_NORMAL &&
+                            SetThreadPriority(handle, THREAD_PRIORITY_NORMAL);
+#endif
+        idle_cv.wait(queue_lock, [this] { return !busy; });
+#ifdef _WIN32
+        if (raised) {
+            SetThreadPriority(handle, priority);
+        }
+#endif
+        // Preserve any frames submitted while the worker was finishing.
+        while (!jobs.empty()) {
+            pending.push_back(std::move(jobs.front()));
+            jobs.pop_front();
+        }
+        pending.swap(jobs);
+        queue_cv.notify_one();
+    }
     const auto t0 = Clock::now();
     while (entries.size() - 1 > index) {
         const auto& older = entries[entries.size() - 2];
@@ -596,6 +642,8 @@ bool Rewind::LoadEntry(std::size_t index) {
     std::vector<u8> arc = target->archive_compressed
                               ? Common::Compression::DecompressDataZSTD(target->archive)
                               : target->archive;
+    // The archive copy and FCRAM undo are now independent of the encoder.
+    queue_lock.unlock();
     const auto t1 = Clock::now();
     RewindMem::fcram_load_source = shadow.get();
     RewindMem::compact_archive = true;
@@ -979,6 +1027,7 @@ bool Rewind::ShowVideoAt(double pos) {
     const bool indicator = !finishing && Settings::rewind_indicator.load();
     std::shared_ptr<VideoFrame> vf;
     bool compressed;
+    double first_floor = 0.0;
     {
         std::scoped_lock lock{entries_mutex};
         // Newest frame at or before `pos`.
@@ -992,6 +1041,9 @@ bool Rewind::ShowVideoAt(double pos) {
             --it;
         }
         vf = *it;
+        if (!shown_count && !finishing) {
+            first_floor = std::max(entries.empty() ? 0.0 : entries.front()->t, video.front()->t);
+        }
         // Release and preference changes must redraw even at the history floor.
         if (vf.get() == shown && shown_indicator == indicator) {
             return true;
@@ -1020,6 +1072,10 @@ bool Rewind::ShowVideoAt(double pos) {
     shown_audio_pos = vf->audio_pos;
     if (changed_frame) {
         ++shown_count;
+    }
+    // Seed the FIFO before a cold presentation can consume an entire tap.
+    if (changed_frame && shown_count == 1 && !finishing && system.DSP().RewindUsesFifo()) {
+        PlayAudio(first_floor, 0.0);
     }
     if (indicator) {
         DrawRewindText(show_buf.data(), vf->width, vf->height);
@@ -1058,11 +1114,13 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
                            video.empty() ? 0.0 : video.front()->t);
     }
     if (!held && !finishing) {
-        // Stop at the snapshot at or just before the frame shown, and keep playing down to it.
+        // Include the final tick. The first presentation may have blocked
+        // until release, leaving play_pos at the original game position.
+        const double release_pos = std::max(floor_t, play_pos - dt * RewindSpeed);
         finishing = true;
         std::size_t index = 0;
         for (std::size_t i = 0; i < entries.size(); i++) {
-            if (entries[i]->t <= play_pos) {
+            if (entries[i]->t <= release_pos) {
                 index = i;
             }
         }
@@ -1072,6 +1130,7 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
     }
     const double stop_at = finishing ? play_floor : floor_t;
     play_pos = std::max(stop_at, play_pos - dt * RewindSpeed);
+    const bool first_picture = shown_count == 0;
     if (!ShowVideoAt(play_pos)) {
         LOG_WARNING(Core, "Rewind: the renderer cannot show recorded frames; stepping instead");
         mode = Mode::Steps;
@@ -1084,7 +1143,7 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
         rewinding = false;
         return false;
     }
-    if (!finishing) {
+    if (!finishing && (!first_picture || !audio_pushed)) {
         PlayAudio(stop_at, dt);
     }
     if (finishing && play_pos <= play_floor) {
@@ -1122,7 +1181,8 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
                      from - play_time, frames, entries.size(), audio_pushed, audio_nonzero);
             return false;
         }
-        // Async operations pending: try again next tick.
+        // A late pending operation also needs a guest slice before retry.
+        return false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return true;

@@ -112,16 +112,25 @@ public:
     }
 
     // Producer only, after Release and before AdoptForward. The callback
-    // may read history but never mutates its PCM. Keep up to the first 120 ms
-    // unmodified, so the handoff is immediate even on a slow restore.
+    // may read history but never mutates its PCM. Preserve the original onset.
     void CoverShortRestore(bool stretch) {
-        const auto head = std::min<std::size_t>(native_sample_rate * 120 / 1000, history.size() / 3);
         constexpr std::size_t blend = 256;
         constexpr std::size_t target = native_sample_rate * 4;
         if (RewindDiagnostic::Enabled())
             RewindDiagnostic::Emit('H', 0, history.data(), static_cast<unsigned int>(history.size()*4));
         if (!stretch || history.size() >= target || history.size() < 1536)
             return;
+        // A snapshot can fall in a quiet stretch. Expanding that silence
+        // delays the first sound even when the preview starts immediately.
+        const auto first = std::find_if(history.begin(), history.end(), [](const Frame& f) {
+            return f[0] != 0 || f[1] != 0;
+        });
+        const auto audible_span = static_cast<std::size_t>(history.end() - first);
+        if (audible_span < 1536) {
+            return;
+        }
+        const auto head = history.size() - audible_span +
+                          std::min<std::size_t>(native_sample_rate * 120 / 1000, audible_span / 3);
         soundtouch::SoundTouch scaler;
         scaler.setChannels(2);
         scaler.setSampleRate(native_sample_rate);

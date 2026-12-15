@@ -824,12 +824,14 @@ void Rewind::PlayAudio(double stop_at, double elapsed) {
     constexpr u32 Rate = AudioCore::native_sample_rate;
     constexpr u32 Granule = Rate / 20; // 50 ms, read at native pitch
     constexpr u32 Fade = 96;
-    // Cover 100 ms of ordinary tick jitter. Budget
-    // whole callbacks, leaving at least half of the stereo FIFO free.
+    // Preserve push-only timing. A queued sink may have to bridge a
+    // cold present. Leave one block free in the existing 8192-frame FIFO.
+    // ReleaseForward detaches the sink and discards the unused lookahead.
     constexpr u32 Block = 1024;
     constexpr u32 TickFrames = (Rate + 9) / 10;
     constexpr u32 Reserve = ((TickFrames + Block - 1) / Block) * Block;
-    static_assert(Reserve <= 4096);
+    constexpr u32 QueuedReserve = 7 * Block;
+    static_assert(Reserve <= QueuedReserve && QueuedReserve < 8192);
     if (!shown_count) {
         return;
     }
@@ -842,14 +844,14 @@ void Rewind::PlayAudio(double stop_at, double elapsed) {
     // A queued sink needs future audio. A push-only frontend instead needs
     // the samples since the last tick, including the final partial tick.
     const u64 span = frames((buffered ? play_pos : play_time) - stop_at);
-    const u64 target = buffered ? Reserve : frames(play_time - play_pos);
+    const u64 target = buffered ? QueuedReserve : frames(play_time - play_pos);
     // After a stall longer than our entire reserve, do not replay missed
     // history late. Never discard queued samples from the producer thread.
     // The callback itself can stall with the renderer. A nonempty FIFO
     // then hides lost wall time. Count frames already queued once, and
     // seek only when a complete grain has fallen behind the video clock.
     const u64 next_cursor = frames(play_time - play_pos) + queued;
-    const bool drained = buffered && ((!queued && elapsed * Rate > Reserve) ||
+    const bool drained = buffered && ((!queued && elapsed * Rate > QueuedReserve) ||
                                       next_cursor > audio_cursor + Granule);
     if (drained) {
         audio_cursor = next_cursor;
@@ -867,9 +869,9 @@ void Rewind::PlayAudio(double stop_at, double elapsed) {
         return;
     }
     const auto budget = static_cast<u32>(
-        std::min<u64>({Reserve, available, target - consumed}));
+        std::min<u64>({buffered ? QueuedReserve : Reserve, available, target - consumed}));
 
-    std::array<std::array<s16, 2>, Reserve> chunk;
+    std::array<std::array<s16, 2>, QueuedReserve> chunk;
     std::unique_lock lock{audio_mutex};
     if (audio_ring.empty()) {
         return;
@@ -1023,11 +1025,10 @@ void Rewind::OnVideoFrame(const u8* pixels, u32 width, u32 height) {
     });
 }
 
-bool Rewind::ShowVideoAt(double pos) {
+bool Rewind::ShowVideoAt(double pos, double stop_at, double elapsed) {
     const bool indicator = !finishing && Settings::rewind_indicator.load();
     std::shared_ptr<VideoFrame> vf;
     bool compressed;
-    double first_floor = 0.0;
     {
         std::scoped_lock lock{entries_mutex};
         // Newest frame at or before `pos`.
@@ -1041,9 +1042,6 @@ bool Rewind::ShowVideoAt(double pos) {
             --it;
         }
         vf = *it;
-        if (!shown_count && !finishing) {
-            first_floor = std::max(entries.empty() ? 0.0 : entries.front()->t, video.front()->t);
-        }
         // Release and preference changes must redraw even at the history floor.
         if (vf.get() == shown && shown_indicator == indicator) {
             return true;
@@ -1073,9 +1071,10 @@ bool Rewind::ShowVideoAt(double pos) {
     if (changed_frame) {
         ++shown_count;
     }
-    // Seed the FIFO before a cold presentation can consume an entire tap.
-    if (changed_frame && shown_count == 1 && !finishing && system.DSP().RewindUsesFifo()) {
-        PlayAudio(first_floor, 0.0);
+    // A slow present may consume most of the FIFO reserve. Feed it at
+    // the selected picture's timestamp, before blocking on the renderer.
+    if (changed_frame && !finishing && system.DSP().RewindUsesFifo()) {
+        PlayAudio(stop_at, elapsed);
     }
     if (indicator) {
         DrawRewindText(show_buf.data(), vf->width, vf->height);
@@ -1130,8 +1129,8 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
     }
     const double stop_at = finishing ? play_floor : floor_t;
     play_pos = std::max(stop_at, play_pos - dt * RewindSpeed);
-    const bool first_picture = shown_count == 0;
-    if (!ShowVideoAt(play_pos)) {
+    const auto previous_count = shown_count;
+    if (!ShowVideoAt(play_pos, stop_at, dt)) {
         LOG_WARNING(Core, "Rewind: the renderer cannot show recorded frames; stepping instead");
         mode = Mode::Steps;
         video_broken = true;
@@ -1143,7 +1142,8 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
         rewinding = false;
         return false;
     }
-    if (!finishing && (!first_picture || !audio_pushed)) {
+    // No new picture, or a push-only sink: account for this tick here.
+    if (!finishing && (shown_count == previous_count || !system.DSP().RewindUsesFifo())) {
         PlayAudio(stop_at, dt);
     }
     if (finishing && play_pos <= play_floor) {

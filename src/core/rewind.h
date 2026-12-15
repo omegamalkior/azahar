@@ -103,7 +103,7 @@ private:
         bool encoded = false;
     };
     void OnVideoFrame(const u8* pixels, u32 width, u32 height);
-    bool ShowVideoAt(double pos);
+    bool ShowVideoAt(double pos, double stop_at, double elapsed);
     bool TickVideoRewind(bool held, std::chrono::steady_clock::time_point now);
     void RegisterCapture();
     std::deque<std::shared_ptr<VideoFrame>> video; // guarded by entries_mutex

@@ -558,11 +558,15 @@ GMainWindow::GMainWindow(Core::System& system_)
     connect(ui->menubar, &QMenuBar::hovered, this, &GMainWindow::OnMouseActivity);
 
 #ifdef ENABLE_OPENGL
-    gl_renderer = GetOpenGLRenderer();
+    if (!RewindDiagnostic::VirtualOnly()) {
+        gl_renderer = GetOpenGLRenderer();
+    }
 #endif
 
 #ifdef ENABLE_VULKAN
-    physical_devices = GetVulkanPhysicalDevices();
+    if (!RewindDiagnostic::VirtualOnly()) {
+        physical_devices = GetVulkanPhysicalDevices();
+    }
 #endif
 
     if (!game_path.isEmpty()) {

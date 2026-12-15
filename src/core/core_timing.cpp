@@ -22,6 +22,14 @@ bool Timing::Event::operator<(const Timing::Event& right) const {
 }
 
 Timing::Timing(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks) {
+    ResetForRewind(num_cores, cpu_clock_percentage, override_base_ticks);
+}
+
+void Timing::ResetForRewind(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks) {
+    current_timer = nullptr;
+    timers.clear();
+    event_types.clear();
+    event_queue_locked = false;
     // Generate non-zero base tick count to simulate time the system ran before launching the game.
     // This accounts for games that rely on the system tick to seed randomness.
     const auto base_ticks = override_base_ticks >= 0 ? override_base_ticks : GenerateBaseTicks();

@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include <chrono>
+#include <functional>
 #include <sstream>
 #include <cryptopp/hex.h>
 #include <fmt/ranges.h>
@@ -13,6 +14,7 @@
 #include "common/swap.h"
 #include "common/zstd_compression.h"
 #include "core/core.h"
+#include "core/rewind.h"
 #include "core/loader/loader.h"
 #include "core/movie.h"
 #include "core/savestate.h"
@@ -355,10 +357,31 @@ private:
 
 class MemInBuf : public std::streambuf {
 public:
-    MemInBuf(const u8* p, std::size_t n) {
+    MemInBuf(const u8* p, std::size_t n, std::function<void()> next)
+        : service{std::move(next)} {
         char* b = const_cast<char*>(reinterpret_cast<const char*>(p));
         setg(b, b, b + n);
     }
+
+protected:
+    // Boost reads through sgetn. During an internal rewind, service the
+    // stream on the emulation thread even in a large service object graph.
+    std::streamsize xsgetn(char* dst, std::streamsize size) override {
+        if (service && (++reads % 32 == 0 || size >= 16384)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last >= std::chrono::milliseconds(1)) {
+                service();
+                // Do not let a slow present consume the next work interval.
+                last = std::chrono::steady_clock::now();
+            }
+        }
+        return std::streambuf::xsgetn(dst, size);
+    }
+
+private:
+    std::function<void()> service;
+    unsigned int reads = 0;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 } // namespace
 
@@ -371,7 +394,11 @@ void System::SerializeRaw(std::vector<u8>& out) const {
 }
 
 void System::DeserializeRaw(const u8* data, std::size_t size) {
-    MemInBuf buf{data, size};
+    std::function<void()> service;
+    if (rewind_loading && rewind && rewind->preparing && !rewind->finishing) {
+        service = [this] { rewind->ServiceArchive(rewind_held.load()); };
+    }
+    MemInBuf buf{data, size, std::move(service)};
     std::istream is{&buf};
     iarchive ia{is};
     ia&* this;

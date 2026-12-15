@@ -20,6 +20,9 @@
 #endif
 #include "core/hle/kernel/svc.h"
 #include "core/memory.h"
+#include "common/settings.h"
+#include <cstring>
+#include <unordered_map>
 
 #ifndef SIGILL
 constexpr u32 SIGILL = 4;
@@ -34,11 +37,40 @@ namespace Core {
 class DynarmicUserCallbacks final : public Dynarmic::A32::UserCallbacks {
 public:
     explicit DynarmicUserCallbacks(ARM_Dynarmic& parent)
-        : parent(parent), svc_context(parent.system), memory(parent.memory) {}
+        : parent(parent), svc_context(std::make_unique<Kernel::SVCContext>(parent.system)), memory(parent.memory) {}
     ~DynarmicUserCallbacks() = default;
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
-        return memory.Read32OrNullopt(vaddr);
+        const auto code = memory.Read32OrNullopt(vaddr);
+        auto& snapshot = translations[parent.jit];
+        if (snapshot.cold) return code;
+        if (!Settings::values.rewind_enabled.GetValue() || !parent.current_page_table) {
+            snapshot.cold = true;
+            return code;
+        }
+        const u32 page = vaddr >> Memory::CITRA_PAGE_BITS;
+        const u32 offset = vaddr & (Memory::CITRA_PAGE_SIZE - 1);
+        const auto* bytes = parent.current_page_table->GetPointerArray()[page];
+        auto it = snapshot.pages.find(page);
+        if (it == snapshot.pages.end()) {
+            // Bound the map even for guests with dynamic executable regions.
+            if (snapshot.pages.size() >= 2048) {
+                snapshot.cold = true;
+                return code;
+            }
+            it = snapshot.pages.try_emplace(page).first;
+            if (bytes) {
+                std::memcpy(it->second.original.data(), bytes, Memory::CITRA_PAGE_SIZE);
+            }
+        }
+        if (!bytes || !code || offset > Memory::CITRA_PAGE_SIZE - sizeof(u32)) {
+            it->second.unstable = true;
+        } else {
+            u32 original{};
+            std::memcpy(&original, it->second.original.data() + offset, sizeof(original));
+            if (original != *code) it->second.unstable = true;
+        }
+        return code;
     }
 
     std::uint8_t MemoryRead8(VAddr vaddr) override {
@@ -87,7 +119,7 @@ public:
     }
 
     void CallSVC(std::uint32_t swi) override {
-        svc_context.CallSVC(swi);
+        svc_context->CallSVC(swi);
     }
 
     void ExceptionRaised(VAddr pc, Dynarmic::A32::Exception exception) override {
@@ -171,8 +203,17 @@ public:
         return Core::TicksForInstruction(is_thumb, instruction);
     }
 
+    struct CodePage {
+        std::array<u8, Memory::CITRA_PAGE_SIZE> original{};
+        bool unstable = false;
+    };
+    struct Translations {
+        std::unordered_map<u32, CodePage> pages;
+        bool cold = false;
+    };
+    std::unordered_map<Dynarmic::A32::Jit*, Translations> translations;
     ARM_Dynarmic& parent;
-    Kernel::SVCContext svc_context;
+    std::unique_ptr<Kernel::SVCContext> svc_context;
     Memory::MemorySystem& memory;
 };
 
@@ -186,6 +227,71 @@ ARM_Dynarmic::ARM_Dynarmic(Core::System& system_, Memory::MemorySystem& memory_,
 }
 
 ARM_Dynarmic::~ARM_Dynarmic() = default;
+
+void ARM_Dynarmic::DetachForRewind() {
+    // The SVC dispatcher references the old kernel directly. The translation
+    // callbacks, host memory system and exclusive monitor retain their addresses.
+    cb->svc_context.reset();
+    timer.reset();
+    exclusive_monitor.ClearExclusive(GetID());
+    for (auto& [table, cache] : jits) {
+        cache->Reset();
+        // Reset also clears the pending signal. Re-arm it so a second jump
+        // before Run() cannot forget an older outstanding invalidation.
+        cache->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+    }
+    cp15_state = {};
+    fpexc = 0;
+    break_flag = false;
+}
+
+void ARM_Dynarmic::AttachForRewind(std::shared_ptr<Core::Timing::Timer> next_timer) {
+    timer = std::move(next_timer);
+    cb->svc_context = std::make_unique<Kernel::SVCContext>(system);
+    SetPageTable({});
+}
+
+void ARM_Dynarmic::VerifyRewindCode() {
+    // No guest instructions are run between deserialization and this check.
+    // Keep a translated block only if its address space is the same object
+    // and every page used for instruction fetch is still byte-identical.
+    for (auto it = jits.begin(); it != jits.end();) {
+        const auto& table = it->first;
+        auto* cache = it->second.get();
+        if (table && std::find(Memory::rewind_tables->active.begin(),
+                               Memory::rewind_tables->active.end(), table) ==
+                         Memory::rewind_tables->active.end() && table != current_page_table) {
+            cb->translations.erase(cache);
+            it = jits.erase(it);
+            continue;
+        }
+        ++it;
+        auto& snapshot = cb->translations[cache];
+        if (!table || snapshot.cold || snapshot.pages.empty()) {
+            cache->ClearCache();
+            snapshot = {};
+            continue;
+        }
+        // Invalidate every translated block intersecting a modified code page.
+        // Include both edges for a Thumb instruction spanning two pages.
+        for (auto pos = snapshot.pages.begin(); pos != snapshot.pages.end();) {
+            const u32 page = pos->first;
+            const auto& saved = pos->second;
+            const auto* bytes = table->GetPointerArray()[page];
+            const bool same = !saved.unstable && bytes &&
+                              !std::memcmp(bytes, saved.original.data(), saved.original.size());
+            if (same) {
+                ++pos;
+                continue;
+            }
+            const u64 base = u64{page} << Memory::CITRA_PAGE_BITS;
+            const u64 from = base < 4 ? 0 : base - 4;
+            const u64 end = std::min<u64>(u64{1} << 32, base + Memory::CITRA_PAGE_SIZE + 4);
+            cache->InvalidateCacheRange(static_cast<u32>(from), static_cast<std::size_t>(end - from));
+            pos = snapshot.pages.erase(pos);
+        }
+    }
+}
 
 MICROPROFILE_DEFINE(ARM_Jit, "ARM JIT", "ARM JIT", MP_RGB(255, 64, 64));
 

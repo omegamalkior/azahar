@@ -105,6 +105,41 @@ std::size_t TimeStretcher::Process(const s16* in, std::size_t num_in, s16* out,
     }
 }
 
+void TimeStretcher::Prime(const s16* in, std::size_t count) {
+    if (!count) return;
+    stretch_ratio = 1.0;
+    sound_touch->setTempo(stretch_ratio);
+    if constexpr (std::is_floating_point_v<soundtouch::SAMPLETYPE>) {
+        // Avoid allocations on the audio thread during handoff.
+        std::array<soundtouch::SAMPLETYPE, 512> block;
+        while (count) {
+            const auto n = std::min<std::size_t>(count, block.size() / 2);
+            for (std::size_t i = 0; i < n * 2; ++i) {
+                block[i] = static_cast<soundtouch::SAMPLETYPE>(in[i]) /
+                           std::numeric_limits<s16>::max();
+            }
+            sound_touch->putSamples(block.data(), static_cast<u32>(n));
+            in += n * 2;
+            count -= n;
+        }
+    } else {
+        sound_touch->putSamples(reinterpret_cast<const soundtouch::SAMPLETYPE*>(in),
+                                static_cast<u32>(count));
+    }
+}
+
+std::size_t TimeStretcher::Buffered() const {
+    return Ready() + sound_touch->numUnprocessedSamples();
+}
+
+std::size_t TimeStretcher::Ready() const {
+    return sound_touch->numSamples();
+}
+
+std::size_t TimeStretcher::Skip(std::size_t count) {
+    return sound_touch->receiveSamples(static_cast<u32>(std::min(count, Ready())));
+}
+
 void TimeStretcher::Clear() {
     sound_touch->clear();
 }

@@ -31,6 +31,7 @@
 #include <vector>
 #include "common/common_types.h"
 
+namespace Memory { struct PageTable; }
 namespace AudioCore { struct RewindHandoff; }
 
 namespace Core {
@@ -48,6 +49,10 @@ bool TakeDirtyPages(u8* base, std::size_t size, std::vector<u32>& pages);
 /// Set by Rewind around (de)serialization; read by MemorySystem::serialize.
 extern bool skip_fcram_on_save;
 extern const u8* fcram_load_source;
+
+/// Activate the incremental copy only when the original guest allocation survived.
+void RetainFcram(u8* base);
+void RestoreFcram(u8* base);
 } // namespace RewindMem
 
 class Rewind {
@@ -76,6 +81,7 @@ private:
         std::chrono::steady_clock::time_point time;
         u64 audio_pos = 0;
         double t = 0; // play time (seconds of emulation that ran), see `play_time`
+        std::vector<std::weak_ptr<Memory::PageTable>> tables;
         std::vector<u8> archive; // zstd once `archive_compressed`
         bool archive_compressed = false;
         std::vector<u32> undo_pages; // pages restored by `undo` (FCRAM state of this snapshot)
@@ -91,6 +97,20 @@ private:
     bool Baseline(u8* fcram);
     void Step();
     bool LoadEntry(std::size_t index);
+    std::size_t SnapshotAt(double pos) const;
+    void OnRelease(double pos);
+    void PumpDuringRestore(bool held);
+    // Valid only across a single successful internal restore.
+    std::function<void()> restore_textures;
+    bool can_prepare = false;
+    bool preparing = false;
+    bool pump_archive = false;
+    std::weak_ptr<Entry> buffered_entry; // identifies buffer_pool.back(), under queue_mutex
+    void ServiceArchive(bool held);
+    bool picture_failed = false;
+    double preparing_floor = 0;
+    std::weak_ptr<Entry> prepared;
+    std::weak_ptr<Entry> preparing_entry;
 
     // Rewind video: small copies of the picture, recorded as the game runs, played backwards at
     // 2x while rewinding (like The Oracles Project). The state is loaded once, when rewinding
@@ -122,7 +142,7 @@ private:
 
     // Rewind sound: the last minute of DSP output; played backwards in 50 ms pieces.
     void PlayAudio(double stop_at, double elapsed = 0.0);
-    void ReleaseAudio(u64 start);
+    void ReleaseAudio(u64 start, bool allow_stretch);
     std::mutex audio_mutex;
     std::vector<std::array<s16, 2>> audio_ring;
     // Only [audio_first, audio_total) still contains this timeline's samples.
@@ -185,6 +205,17 @@ private:
     std::deque<std::function<void()>> jobs;
     bool busy = false;
     bool stop_worker = false;
+
+    // One decoded, adjacent undo operation. A different hold or a new
+    // branch never consumes a result from the previous pair of entries.
+    struct DecodedStep {
+        std::weak_ptr<Entry> upper;
+        std::weak_ptr<Entry> lower;
+        std::vector<u8> archive;
+        std::vector<u8> undo;
+        bool valid = false;
+    };
+    std::shared_ptr<DecodedStep> next_step;
 };
 
 } // namespace Core

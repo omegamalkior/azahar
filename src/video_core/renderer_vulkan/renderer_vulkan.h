@@ -80,6 +80,25 @@ public:
     void NotifySurfaceChanged(bool second) override;
 
     void SwapBuffers() override;
+
+    void PrepareForRewind(std::function<void()>& restore) {
+        // A late readback must never re-enter the capture ring after a jump.
+        scheduler.Finish();
+        main_present_window.WaitPresent();
+        if (secondary_present_window_ptr) {
+            secondary_present_window_ptr->WaitPresent();
+        }
+        SetRewindCapture({}, rewind_max_height, rewind_every);
+        rewind_counter = 0;
+        rewind_next = 0;
+        rasterizer.DiscardForRewind(restore);
+        // The cache requires a completed tick strictly later than retirement.
+        // Let the next draw recycle the old surfaces instead of allocating a second set.
+        scheduler.Finish();
+        for (auto& screen : screen_infos) {
+            screen.image_view = screen.texture.image_view;
+        }
+    }
     void SetRewindCapture(RewindFrameSink sink, u32 max_height, u32 every) override;
     bool ShowRewindFrame(const u8* pixels, u32 width, u32 height) override;
     void TryPresent(int timeout_ms, bool is_secondary) override {}

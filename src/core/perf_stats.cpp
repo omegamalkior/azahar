@@ -268,6 +268,14 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
     }
 
     auto now = Clock::now();
+    // There is no catch-up debt when the emulated clock jumped backwards.
+    // Start a new frame budget at this real frame instead of bursting through
+    // the first few frames faster than the selected limit.
+    if (current_system_time_us < previous_system_time_us) {
+        frame_limiting_delta_err = microseconds::zero();
+        previous_system_time_us = current_system_time_us;
+        previous_walltime = now;
+    }
     double sleep_scale = Settings::GetFrameLimit() / 100.0;
 
     if (Settings::GetFrameLimit() == 0) {

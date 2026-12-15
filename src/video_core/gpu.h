@@ -63,6 +63,13 @@ public:
     /// Flushes and invalidates all memory in the rasterizer cache and removes any leftover state.
     void ClearAll(bool flush);
 
+    /// Keep the host device only when its backend can detach from this guest.
+    bool SupportsRewindPreparation() const;
+    // Restore per-game clock scaling before the first guest instruction.
+    bool UpdateFrameTiming();
+    bool PrepareForRewind(std::function<void()>& restore);
+    void RegisterVBlank();
+
     /// Executes the provided GSP command.
     Result Execute(const Service::GSP::Command& command);
 
@@ -127,6 +134,7 @@ private:
 
 private:
     friend class RightEyeDisabler;
+    void InvalidatePicaState();
     struct Impl;
     std::unique_ptr<Impl> impl;
 

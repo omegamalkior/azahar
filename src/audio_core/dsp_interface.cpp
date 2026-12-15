@@ -99,10 +99,25 @@ public:
         return lock;
     }
 
-    void Release(std::vector<Frame> pcm) {
+    // Latency is captured under BeginReverse before the live FIFO is reset.
+    void SaveLatency(std::size_t count) {
+        latency = count;
+    }
+    std::size_t Latency() const {
+        return latency;
+    }
+    std::size_t PlayedAhead() const {
+        return waiting && preroll && cursor > preroll ? cursor - preroll : 0;
+    }
+    bool Aligned() const {
+        return waiting && preroll;
+    }
+
+    void Release(std::vector<Frame> pcm, std::size_t lead) {
         std::scoped_lock lock{mutex};
         pull = {};
         history.swap(pcm);
+        preroll = std::min(lead, history.size());
         cursor = 0;
         waiting = true;
         // Keep both edges inside even a very short recording. An empty
@@ -117,7 +132,7 @@ public:
         constexpr std::size_t blend = 256;
         constexpr std::size_t target = native_sample_rate * 4;
         if (RewindDiagnostic::Enabled())
-            RewindDiagnostic::Emit('H', 0, history.data(), static_cast<unsigned int>(history.size()*4));
+            RewindDiagnostic::Emit('H', preroll, history.data(), static_cast<unsigned int>(history.size()*4));
         if (!stretch || history.size() >= target || history.size() < 1536)
             return;
         // A snapshot can fall in a quiet stretch. Expanding that silence
@@ -209,8 +224,26 @@ public:
             std::fill_n(dst, 2 * frames, 0);
             return;
         }
-        const auto live = pull ? pull(dst, frames) : 0;
+        // An arbitrary device block may straddle the precise point at which
+        // the restored guest starts. Split it once without taking a second lock.
+        if (waiting && preroll > cursor && preroll - cursor < frames) {
+            const auto n = preroll - cursor;
+            RenderLocked(dst, n);
+            dst += n * 2;
+            frames -= n;
+        }
+        RenderLocked(dst, frames);
+    }
+
+private:
+    void RenderLocked(s16* dst, std::size_t frames) {
+        const bool before_boundary = waiting && cursor < preroll;
+        if (before_boundary && pull) {
+            pull(nullptr, 0);
+        }
+        const auto live = !before_boundary && pull ? pull(dst, frames) : 0;
         if (waiting && live) {
+            RewindDiagnostic::Emit('i', cursor);
             RewindDiagnostic::Emit('L', live);
             waiting = false;
             StartRamp();
@@ -254,6 +287,8 @@ private:
     Pull pull;
     std::vector<Frame> history;
     std::size_t cursor = 0;
+    std::size_t preroll = 0;
+    std::size_t latency = 0;
     bool waiting = false;
     std::size_t clip_edge = 0;
     int width = 96;
@@ -286,16 +321,23 @@ void DspInterface::SetSink(AudioCore::SinkType sink_type, std::string_view audio
     }
 }
 
+void DspInterface::ResetPendingCsnd() {
+    std::scoped_lock lock{csnd_mutex};
+    csnd_pending.clear();
+    dsp_samples_since_csnd_frame = 0;
+    csnd_frames_without_dsp = 0;
+}
+
 std::unique_ptr<RewindHandoff> DspInterface::ReleaseForward(
-    std::vector<std::array<s16, 2>> pcm) {
+    std::vector<std::array<s16, 2>> pcm, bool allow_stretch, std::size_t lead) {
     std::scoped_lock lock{sink_mutex};
     if (!sink || !route || sink->ImmediateSubmission()) {
         RewindOutput(false);
         return {};
     }
     auto pending = std::make_unique<RewindHandoff>();
-    route->Release(std::move(pcm));
-    route->CoverShortRestore(enable_time_stretching.load());
+    route->Release(std::move(pcm), lead);
+    route->CoverShortRestore(allow_stretch && enable_time_stretching.load());
     // No consumer can reach the old DSP now. A cancelled restore may hand
     // this same DSP back to the sink, so drop both sources of stale audio.
     fifo.Discard(fifo.Capacity());
@@ -321,7 +363,31 @@ void DspInterface::AdoptForward(std::unique_ptr<RewindHandoff> pending) {
     route = std::move(pending->route);
     output_paused = pending->paused;
     time_stretcher.SetOutputSampleRate(sink->GetNativeSampleRate());
-    route->Attach([this, priming = true](s16* b, std::size_t n) mutable -> std::size_t {
+    route->Attach([this, priming = true, skipped = std::size_t{0}]
+                  (s16* b, std::size_t n) mutable -> std::size_t {
+        if (priming && route->Aligned() && !rewind_output) {
+            const bool stretch = enable_time_stretching.load();
+            if (stretch) {
+                const auto count = fifo.Pop(stretch_pcm.data(), fifo.Capacity());
+                time_stretcher.Prime(stretch_pcm.data(), count);
+            }
+            if (n == 0) return 0;
+            const auto ahead = route->PlayedAhead();
+            if (ahead > skipped) {
+                const auto pending = ahead - skipped;
+                if (stretch) {
+                    skipped += time_stretcher.Skip(pending);
+                } else {
+                    const auto drop = std::min(pending, fifo.Size());
+                    fifo.Discard(drop);
+                    skipped += drop;
+                }
+            }
+            const auto available = stretch ? time_stretcher.Ready() : fifo.Size();
+            if (route->CanCover(n) && (skipped < ahead || available < n)) return 0;
+            priming = false;
+        }
+        if (n == 0) return 0;
         if (priming) {
             const auto ready = fifo.Size();
             // Do not strand a short live prefix followed by held samples.
@@ -430,7 +496,11 @@ void DspInterface::PushSamples(std::span<const std::array<s16, 2>> samples) {
     }
 }
 
-void DspInterface::RewindOutput(bool on) {
+std::size_t DspInterface::RewindLatency() const {
+    return route ? route->Latency() : 0;
+}
+
+void DspInterface::RewindOutput(bool on, std::span<const std::array<s16, 2>> first) {
     if (rewind_output.load() == on) {
         return;
     }
@@ -438,6 +508,13 @@ void DspInterface::RewindOutput(bool on) {
         std::scoped_lock sink_lock{sink_mutex};
         if (route && sink && !sink->ImmediateSubmission()) {
             auto guard = route->BeginReverse();
+            const auto buffered = fifo.Size() + (enable_time_stretching ? time_stretcher.Buffered() : 0);
+            // Carry the real device pipeline forward rather than replaying the
+            // same samples at the end of the bridge. Bound startup to one FIFO.
+            const auto lead = std::clamp<std::size_t>(buffered,
+                enable_time_stretching ? 6144 : 1536, fifo.Capacity() - 1);
+            route->SaveLatency(lead);
+            RewindDiagnostic::Emit('a', buffered);
             // Queued forward PCM must neither play nor consume the reverse budget.
             fifo.Discard(fifo.Capacity());
             fifo_low_fill = std::numeric_limits<std::size_t>::max();
@@ -447,6 +524,7 @@ void DspInterface::RewindOutput(bool on) {
             rewind_end.store(NoEdge);
             rewind_start.store(fifo.WritePosition());
             rewind_output = true;
+            if (!first.empty()) fifo.Push(first.data(), first.size());
             return;
         }
         rewind_end.store(NoEdge);
@@ -503,13 +581,15 @@ void DspInterface::RewindPush(std::span<const std::array<s16, 2>> samples) {
     }
     if (sink->ImmediateSubmission()) {
         sink->PushSamples(samples.data(), samples.size());
+    } else if (!rewind_output) {
+        RewindOutput(true, samples);
     } else {
         fifo.Push(samples.data(), samples.size());
     }
 }
 
 std::size_t DspInterface::RewindFifoFill() const {
-    return fifo.Size();
+    return rewind_output ? fifo.Size() : 0;
 }
 
 bool DspInterface::RewindUsesFifo() const {

@@ -145,14 +145,17 @@ public:
 
     // Local change (2026-12-11): rewind sound. While rewind output is on, the samples pushed here
     // go straight to the output (no time stretching, no backlog trimming).
-    void RewindOutput(bool on);
-    std::unique_ptr<RewindHandoff> ReleaseForward(std::vector<std::array<s16, 2>> pcm);
+    void RewindOutput(bool on, std::span<const std::array<s16, 2>> first = {});
+    std::unique_ptr<RewindHandoff> ReleaseForward(std::vector<std::array<s16, 2>> pcm, bool allow_stretch = true,
+                                                  std::size_t lead = 0);
     void AdoptForward(std::unique_ptr<RewindHandoff> handoff);
     void RewindPush(std::span<const std::array<s16, 2>> samples);
     std::size_t RewindFifoFill() const;
     bool RewindUsesFifo() const;
+    std::size_t RewindLatency() const;
 
 protected:
+    void ResetPendingCsnd();
     void OutputFrame(StereoFrame16 frame);
     void OutputSample(std::array<s16, 2> sample);
 

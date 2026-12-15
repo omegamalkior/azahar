@@ -649,41 +649,66 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
 
     LOG_DEBUG(HW_Memory, "initialized OK");
 
-    memory = std::make_unique<Memory::MemorySystem>(*this);
+    const bool resume_renderer = rewind_loading && gpu != nullptr;
+    if (resume_renderer) {
+        // The persistent PICA and renderer keep references to these objects.
+        memory->ResetForRewind();
+    } else {
+        memory = std::make_unique<Memory::MemorySystem>(*this);
+    }
 
-    timing = std::make_unique<Timing>(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
-                                      movie.GetOverrideBaseTicks());
+    if (resume_renderer) {
+        timing->ResetForRewind(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
+                               movie.GetOverrideBaseTicks());
+    } else {
+        timing = std::make_unique<Timing>(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
+                                          movie.GetOverrideBaseTicks());
+    }
 
     kernel = std::make_unique<Kernel::KernelSystem>(
         *memory, *timing, [this] { PrepareReschedule(); }, memory_mode, num_cores,
         movie.GetOverrideInitTime());
 
-    exclusive_monitor = MakeExclusiveMonitor(*memory, num_cores);
-    cpu_cores.reserve(num_cores);
-    if (Settings::values.use_cpu_jit) {
+    bool reuse_cpus = false;
+#if CITRA_ARCH(x86_64)
+    reuse_cpus = resume_renderer && Memory::rewind_tables && exclusive_monitor &&
+                 cpu_cores.size() == num_cores && Settings::values.use_cpu_jit;
+    if (reuse_cpus) {
+        Memory::rewind_tables->reuse = true;
+        for (u32 i = 0; i < num_cores; ++i) {
+            static_cast<ARM_Dynarmic*>(cpu_cores[i].get())->AttachForRewind(timing->GetTimer(i));
+        }
+    }
+#endif
+    if (!reuse_cpus) {
+        cpu_cores.clear();
+        exclusive_monitor = MakeExclusiveMonitor(*memory, num_cores);
+        cpu_cores.reserve(num_cores);
+        if (Settings::values.use_cpu_jit) {
 #if CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)
-        for (u32 i = 0; i < num_cores; ++i) {
-            cpu_cores.push_back(std::make_shared<ARM_Dynarmic>(
-                *this, *memory, i, timing->GetTimer(i), *exclusive_monitor));
-        }
+            for (u32 i = 0; i < num_cores; ++i) {
+                cpu_cores.push_back(std::make_shared<ARM_Dynarmic>(
+                    *this, *memory, i, timing->GetTimer(i), *exclusive_monitor));
+            }
 #else
-        for (u32 i = 0; i < num_cores; ++i) {
-            cpu_cores.push_back(
-                std::make_shared<ARM_DynCom>(*this, *memory, USER32MODE, i, timing->GetTimer(i)));
-        }
-        LOG_WARNING(Core, "CPU JIT requested, but Dynarmic not available");
+            for (u32 i = 0; i < num_cores; ++i) {
+                cpu_cores.push_back(
+                    std::make_shared<ARM_DynCom>(*this, *memory, USER32MODE, i, timing->GetTimer(i)));
+            }
+            LOG_WARNING(Core, "CPU JIT requested, but Dynarmic not available");
 #endif
 #ifdef HAVE_FASTINTERP
-    } else if (Settings::values.use_fastinterp) {
-        for (u32 i = 0; i < num_cores; ++i) {
-            cpu_cores.push_back(std::make_shared<FastInterp::ARM_FastInterp>(*this, *memory, i,
-                                                                             timing->GetTimer(i)));
-        }
+        } else if (Settings::values.use_fastinterp) {
+            for (u32 i = 0; i < num_cores; ++i) {
+                cpu_cores.push_back(std::make_shared<FastInterp::ARM_FastInterp>(*this, *memory, i,
+                                                                                 timing->GetTimer(i)));
+            }
 #endif
-    } else {
-        for (u32 i = 0; i < num_cores; ++i) {
-            cpu_cores.push_back(
-                std::make_shared<ARM_DynCom>(*this, *memory, USER32MODE, i, timing->GetTimer(i)));
+        } else {
+            for (u32 i = 0; i < num_cores; ++i) {
+                cpu_cores.push_back(
+                    std::make_shared<ARM_DynCom>(*this, *memory, USER32MODE, i, timing->GetTimer(i)));
+            }
         }
     }
     running_core = cpu_cores[0].get();
@@ -692,7 +717,10 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
     kernel->SetRunningCPU(cpu_cores[0].get());
 
     const auto audio_emulation = Settings::values.audio_emulation.GetValue();
-    if (audio_emulation == Settings::AudioEmulation::HLE) {
+    const bool keep_reverse_sink = resume_renderer && rewind && rewind->preparing && dsp_core;
+    if (keep_reverse_sink) {
+        static_cast<AudioCore::DspHle&>(*dsp_core).AttachGuestForRewind(*memory, *timing);
+    } else if (audio_emulation == Settings::AudioEmulation::HLE) {
         dsp_core = std::make_unique<AudioCore::DspHle>(*this);
     } else {
         const bool multithread = audio_emulation == Settings::AudioEmulation::LLEMultithreaded;
@@ -700,9 +728,9 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
             *this, multithread, Settings::values.enable_dsp_lle_jit.GetValue());
     }
 
-    if (rewind_loading && rewind && rewind->rewind_handoff) {
+    if (rewind_loading && rewind && !rewind->preparing && rewind->rewind_handoff) {
         dsp_core->AdoptForward(std::move(rewind->rewind_handoff));
-    } else {
+    } else if (!keep_reverse_sink) {
         dsp_core->SetSink(Settings::values.output_type.GetValue(),
                           Settings::values.output_device.GetValue());
     }
@@ -728,7 +756,11 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
     }
 
     auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");
-    gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
+    if (resume_renderer) {
+        gpu->RegisterVBlank();
+    } else {
+        gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
+    }
     gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
         gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
     });
@@ -853,7 +885,11 @@ void System::Shutdown(bool is_deserializing) {
     // Shutdown emulation session
     is_powered_on = false;
 
-    gpu.reset();
+    // An internal rewind stays in the same game, renderer and windows. Drop
+    // all guest-dependent graphics data before changing the guest memory.
+    if (!is_deserializing || !rewind_loading || !gpu || !rewind || !gpu->PrepareForRewind(rewind->restore_textures)) {
+        gpu.reset();
+    }
     if (!is_deserializing) {
         if (rewind) {
             rewind->Clear(true); // local change: free the rewind history on stop
@@ -875,11 +911,32 @@ void System::Shutdown(bool is_deserializing) {
     if (rewind && !(is_deserializing && rewind_loading)) {
         rewind->rewind_handoff.reset();
     }
-    dsp_core.reset();
+    if (gpu && rewind_loading && rewind && rewind->preparing && dsp_core) {
+        static_cast<AudioCore::DspHle&>(*dsp_core).DetachGuestForRewind();
+    } else {
+        dsp_core.reset();
+    }
+    bool retain_cpus = false;
+#if CITRA_ARCH(x86_64)
+    retain_cpus = gpu && rewind_loading && Memory::rewind_tables && !cpu_cores.empty() &&
+                  Settings::values.use_cpu_jit &&
+                  std::all_of(cpu_cores.begin(), cpu_cores.end(), [](const auto& cpu) {
+                      return dynamic_cast<ARM_Dynarmic*>(cpu.get()) != nullptr;
+                  });
+    if (retain_cpus) {
+        for (const auto& cpu : cpu_cores) {
+            static_cast<ARM_Dynarmic*>(cpu.get())->DetachForRewind();
+        }
+    }
+#endif
     kernel.reset();
-    cpu_cores.clear();
-    exclusive_monitor.reset();
-    timing.reset();
+    if (!retain_cpus) {
+        cpu_cores.clear();
+        exclusive_monitor.reset();
+    }
+    if (!gpu) {
+        timing.reset();
+    }
 
     if (video_dumper && video_dumper->IsDumping()) {
         video_dumper->StopDumping();
@@ -890,7 +947,9 @@ void System::Shutdown(bool is_deserializing) {
         room_member->SendGameInfo(game_info);
     }
 
-    memory.reset();
+    if (!gpu) {
+        memory.reset();
+    }
 
     SetInfoLEDColor({});
 
@@ -929,6 +988,9 @@ void System::Reset() {
 }
 
 void System::ApplySettings() {
+    if (!Settings::values.rewind_enabled.GetValue()) {
+        SetRewindHeld(false);
+    }
 #ifdef ENABLE_GDBSTUB
     if (override_gdb_port != -1) {
         GDBStub::SetServerPort(override_gdb_port);
@@ -1039,6 +1101,12 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     const bool rw_time = rewind_serializing && Archive::is_saving::value;
     auto rw_t = std::chrono::steady_clock::now();
     auto rw_mark = [&](int i) {
+        if constexpr (Archive::is_loading::value) {
+            if (rewind_loading && rewind && rewind->preparing) {
+                rewind->pump_archive = true;
+                rewind->PumpDuringRestore(rewind_held.load());
+            }
+        }
         if (rw_time) {
             const auto n = std::chrono::steady_clock::now();
             rewind_section_ms[i] = std::chrono::duration<double, std::milli>(n - rw_t).count();
@@ -1056,6 +1124,9 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     if (Archive::is_loading::value) {
         // When loading, we want to make sure any lingering state gets cleared out before we begin.
         // Shutdown, but persist a few things between loads...
+        if (rewind_loading && rewind && rewind->preparing) {
+            rewind->PumpDuringRestore(rewind_held.load());
+        }
         Shutdown(true);
 
         [[maybe_unused]] const System::ResultStatus result =
@@ -1074,6 +1145,11 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         ar&* cpu_cores[i].get();
     }
     rw_mark(1);
+    // Construct no temporary 1M-entry page tables while Boost restores
+    // Process objects. The actual mappings and registrations are serialized.
+    if (rewind_loading && Memory::rewind_tables && Memory::rewind_tables->reuse) {
+        Memory::rewind_tables->loading_objects = true;
+    }
     ar&* service_manager.get();
     rw_mark(2);
     ar&* archive_manager.get();
@@ -1092,6 +1168,9 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     ar&* memory.get();
     rw_mark(5);
     ar&* kernel.get();
+    if (rewind_loading && Memory::rewind_tables) {
+        Memory::rewind_tables->loading_objects = false;
+    }
     rw_mark(6);
     ar&* gpu.get();
     rw_mark(7);
@@ -1101,6 +1180,13 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     if (Archive::is_loading::value) {
         u32 cheats_pid;
         ar & cheats_pid;
+#if CITRA_ARCH(x86_64)
+        if (Memory::rewind_tables && Memory::rewind_tables->reuse) {
+            for (const auto& cpu : cpu_cores) {
+                static_cast<ARM_Dynarmic*>(cpu.get())->VerifyRewindCode();
+            }
+        }
+#endif
         timing->UnlockEventQueue();
         cheat_engine.Connect(cheats_pid);
 

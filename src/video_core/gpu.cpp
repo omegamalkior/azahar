@@ -30,6 +30,9 @@
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/regs_lcd.h"
 #include "video_core/renderer_base.h"
+#ifdef ENABLE_VULKAN
+#include "video_core/renderer_vulkan/renderer_vulkan.h"
+#endif
 #include "video_core/renderer_software/sw_blitter.h"
 #include "video_core/right_eye_disabler.h"
 #include "video_core/video_core.h"
@@ -103,13 +106,40 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
          Frontend::EmuWindow* secondary_window)
     : right_eye_disabler{std::make_unique<RightEyeDisabler>(*this)},
       impl{std::make_unique<Impl>(system, emu_window, secondary_window)} {
+    RegisterVBlank();
+
+    // Bind the rasterizer to the PICA GPU
+    impl->pica.BindRasterizer(impl->rasterizer);
+}
+
+void GPU::RegisterVBlank() {
     impl->vblank_event = impl->timing.RegisterEvent(
         "GPU::VBlankCallback",
         [this](uintptr_t user_data, s64 cycles_late) { VBlankCallback(user_data, cycles_late); });
     impl->timing.ScheduleEvent(FRAME_TICKS, impl->vblank_event);
+}
 
-    // Bind the rasterizer to the PICA GPU
-    impl->pica.BindRasterizer(impl->rasterizer);
+bool GPU::SupportsRewindPreparation() const {
+#ifdef ENABLE_VULKAN
+    return dynamic_cast<Vulkan::RendererVulkan*>(impl->renderer.get()) != nullptr;
+#else
+    return false;
+#endif
+}
+
+bool GPU::PrepareForRewind(std::function<void()>& restore) {
+#ifdef ENABLE_VULKAN
+    if (auto* renderer = dynamic_cast<Vulkan::RendererVulkan*>(impl->renderer.get())) {
+        // The backend rechecks retained guest textures after VRAM and FCRAM
+        // are restored. Future render targets are discarded.
+        renderer->PrepareForRewind(restore);
+        // Both handlers owned the old GSP. Release them before services go away.
+        SetInterruptHandler({});
+        Core::PerfStats::vblank_rate_multiplier.store(1);
+        return true;
+    }
+#endif
+    return false;
 }
 
 GPU::~GPU() {
@@ -788,18 +818,7 @@ void UpdateOoT3DAspect(Core::System& system, Memory::MemorySystem& memory,
 }
 } // Anonymous namespace
 
-void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
-    // Signal to GSP that GPU interrupt has occurred
-    impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
-    impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
-
-    // Present renderered frame.
-    impl->renderer->SwapBuffers();
-
-    // OoT3D aspect auto-detect (see above). Does nothing for other titles.
-    UpdateOoT3DAspect(impl->system, impl->memory, impl->renderer->GetRenderWindow().GetFramebufferLayout());
-
-    // OoT3D 120 Hz mode (see above). For every other title this is always false.
+bool GPU::UpdateFrameTiming() {
     const bool was_120hz = Core::PerfStats::vblank_rate_multiplier.load() == 2;
     const bool is_120hz = UpdateOoT3D120HzMode(impl->system, impl->memory, was_120hz);
     if (is_120hz != was_120hz) {
@@ -824,6 +843,23 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
     } else if (was_120hz) {
         impl->timing.UpdateClockSpeed(Settings::values.cpu_clock_percentage.GetValue());
     }
+
+    return is_120hz;
+}
+
+void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
+    // Signal to GSP that GPU interrupt has occurred
+    impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
+    impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
+
+    // Present renderered frame.
+    impl->renderer->SwapBuffers();
+
+    // OoT3D aspect auto-detect (see above). Does nothing for other titles.
+    UpdateOoT3DAspect(impl->system, impl->memory, impl->renderer->GetRenderWindow().GetFramebufferLayout());
+
+    // OoT3D 120 Hz mode (see above). For every other title this is always false.
+    const bool is_120hz = UpdateFrameTiming();
 
     // Reschedule recurrent event
     impl->timing.ScheduleEvent((is_120hz ? FRAME_TICKS / 2 : FRAME_TICKS) - cycles_late,
@@ -853,7 +889,11 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
         impl->renderer->Rasterizer()->LoadDefaultDiskResources(false, nullptr);
     }
 
-    // Mark ALL GPU registers as dirty so current state gets uploaded to new renderer
+    InvalidatePicaState();
+}
+
+void GPU::InvalidatePicaState() {
+    // A retained renderer may contain uniforms and lookups from the future.
     impl->pica.dirty_regs.SetAllDirty();
 
     // Also mark shader setups as dirty so uniforms get re-uploaded and
@@ -882,6 +922,9 @@ void GPU::serialize(Archive& ar, const u32 file_version) {
     ar & impl->pica;
     if (Archive::is_loading::value) {
         right_eye_disabler->Reset();
+        if (impl->system.rewind_loading) {
+            InvalidatePicaState();
+        }
     }
 }
 

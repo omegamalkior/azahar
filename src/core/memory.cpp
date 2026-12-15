@@ -365,7 +365,7 @@ private:
         // Local change (2026-12-11): rewind snapshots keep FCRAM outside the archive.
         if (Archive::is_saving::value && Core::RewindMem::skip_fcram_on_save) {
         } else if (Archive::is_loading::value && Core::RewindMem::fcram_load_source) {
-            std::memcpy(fcram.get(), Core::RewindMem::fcram_load_source, Memory::FCRAM_N3DS_SIZE);
+            Core::RewindMem::RestoreFcram(fcram.get());
         } else {
             ar& boost::serialization::make_binary_object(
                 fcram.get(), save_n3ds_ram ? Memory::FCRAM_N3DS_SIZE : Memory::FCRAM_SIZE);
@@ -374,9 +374,20 @@ private:
             n3ds_extra_ram.get(), save_n3ds_ram ? Memory::N3DS_EXTRA_RAM_SIZE : 0);
         ar& boost::serialization::make_binary_object(dsp_ram.get(), Memory::DSP_RAM_SIZE);
         ar & cache_marker;
-        ar & page_table_list;
-        // dsp is set from Core::System at startup
-        ar & current_page_table;
+        if (rewind_tables) {
+            std::size_t count = page_table_list.size();
+            ar & count;
+            if constexpr (Archive::is_loading::value) {
+                page_table_list.resize(count);
+            }
+            for (auto& table : page_table_list) {
+                SerializeTable(ar, table);
+            }
+            SerializeTable(ar, current_page_table);
+        } else {
+            ar & page_table_list;
+            ar & current_page_table;
+        }
         ar & fcram_mem;
         ar & vram_mem;
         ar & n3ds_extra_ram_mem;
@@ -420,6 +431,8 @@ MemorySystem::Impl::Impl(Core::System& system_)
 
 MemorySystem::MemorySystem(Core::System& system) : impl(std::make_unique<Impl>(system)) {}
 MemorySystem::~MemorySystem() = default;
+
+thread_local RewindTableSet* rewind_tables = nullptr;
 
 template <class Archive>
 void MemorySystem::serialize(Archive& ar, const unsigned int file_version) {
@@ -997,6 +1010,16 @@ std::vector<VAddr> MemorySystem::PhysicalToVirtualAddressForRasterizer(PAddr add
               "Trying to use invalid physical address for rasterizer: {:08X} at PC 0x{:08X}", addr,
               impl->GetPC());
     return {};
+}
+
+void MemorySystem::ResetForRewind() {
+    // Keep the MemorySystem identity. Detach the previous process and page
+    // tables before the archive restores guest memory and mappings.
+    Core::RewindMem::RetainFcram(impl->fcram.get());
+    impl->current_page_table.reset();
+    impl->page_table_list.clear();
+    impl->cache_marker = RasterizerCacheMarker{};
+    impl->plugin_fb_address = 0;
 }
 
 void MemorySystem::RewindUncacheAll() {

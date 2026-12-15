@@ -237,8 +237,8 @@ private:
         ar << timer;
         ar << id;
         ar << break_flag;
-        const auto page_table = GetPageTable();
-        ar << page_table;
+        auto page_table = GetPageTable();
+        Memory::SerializeTable(ar, page_table);
         for (int i = 0; i < 15; i++) {
             const auto r = GetReg(i);
             ar << r;
@@ -279,12 +279,14 @@ private:
 
     template <class Archive>
     void load(Archive& ar, const unsigned int file_version) {
-        ClearInstructionCache();
+        if (!Memory::rewind_tables || !Memory::rewind_tables->reuse) {
+            ClearInstructionCache();
+        }
         ar >> timer;
         ar >> id;
         ar >> break_flag;
         std::shared_ptr<Memory::PageTable> page_table{};
-        ar >> page_table;
+        Memory::SerializeTable(ar, page_table);
         SetPageTable(page_table);
         u32 r;
         for (int i = 0; i < 15; i++) {

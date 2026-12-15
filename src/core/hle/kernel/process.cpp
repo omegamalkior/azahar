@@ -686,7 +686,9 @@ void Process::FreeAllMemory() {
 
 Kernel::Process::Process(KernelSystem& kernel)
     : Object(kernel), handle_table(kernel), vm_manager(kernel.memory, *this), kernel(kernel) {
-    kernel.memory.RegisterPageTable(vm_manager.page_table);
+    if (vm_manager.page_table) {
+        kernel.memory.RegisterPageTable(vm_manager.page_table);
+    }
 }
 Kernel::Process::~Process() {
     LOG_INFO(Kernel, "Cleaning up process {}", process_id);
@@ -698,7 +700,9 @@ Kernel::Process::~Process() {
     handle_table.Clear();
 
     FreeAllMemory();
-    kernel.memory.UnregisterPageTable(vm_manager.page_table);
+    if (vm_manager.page_table) {
+        kernel.memory.UnregisterPageTable(vm_manager.page_table);
+    }
 }
 
 std::shared_ptr<Process> KernelSystem::GetProcessById(u32 process_id) const {

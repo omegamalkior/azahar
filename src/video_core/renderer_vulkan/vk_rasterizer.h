@@ -54,6 +54,10 @@ public:
     void InvalidateRegion(PAddr addr, u32 size) override;
     void FlushAndInvalidateRegion(PAddr addr, u32 size) override;
     void ClearAll(bool flush) override;
+
+    void DiscardForRewind(std::function<void()>& restore) {
+        res_cache.DiscardForRewind(restore);
+    }
 #ifdef ENABLE_SURFACE_VIEWER
     void SetSurfaceDebugTracking(bool enabled) override;
     std::optional<VideoCore::SurfaceCacheDebugInfo> GetSurfaceDebugInfo() override;

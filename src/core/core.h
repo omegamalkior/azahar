@@ -434,6 +434,9 @@ public:
     void DeserializeRaw(const u8* data, std::size_t size);
     /// Set by the frontend while the Rewind hotkey is held.
     void RewindAudio(const std::array<s16, 2>* samples, std::size_t count);
+    bool IsRewindHeld() const {
+        return rewind_held.load();
+    }
     void SetRewindHeld(bool held) {
         rewind_held = held;
     }

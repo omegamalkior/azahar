@@ -1,3 +1,4 @@
+#include "common/rewind_diagnostic.h"
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
@@ -135,7 +136,9 @@ void Swapchain::Present() {
 
     MICROPROFILE_SCOPE(Vulkan_Present);
     try {
+        RewindDiagnostic::Emit('Q', image_index);
         [[maybe_unused]] vk::Result result = instance.GetPresentQueue().presentKHR(present_info);
+        RewindDiagnostic::Emit('q', static_cast<u32>(result));
     } catch (vk::OutOfDateKHRError&) {
         needs_recreation = true;
         return;

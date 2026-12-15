@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include "video_core/rasterizer_cache/surface_base.h"
+#include <cstring>
 #include <deque>
+#include "core/memory.h"
 #include <functional>
 #include <list>
 #include <optional>
@@ -141,6 +144,70 @@ public:
 
     /// Clear all cached resources tracked by this cache manager
     void ClearAll(bool flush);
+
+    void DiscardForRewind(std::function<void()>& restore) {
+        // The guest will be replaced. Keep a texture only if it is a pure,
+        // complete read of unchanged physical memory. Never read back a future
+        // render target, and never carry its dirty ownership into an older state.
+        struct SavedTexture {
+            SurfaceId id;
+            std::vector<u8> bytes;
+        };
+        std::vector<SavedTexture> keep;
+        std::size_t bytes_left = 16U << 20;
+        for (auto it = page_table.begin(); it != page_table.end(); ++it) {
+            auto& surfaces = it.value();
+            while (!surfaces.empty()) {
+                const auto id = surfaces.back();
+                auto& surf = slot_surfaces[id];
+                if (False(surf.flags & SurfaceFlagBits::Registered)) {
+                    surfaces.pop_back(); // already retained on another page
+                    continue;
+                }
+                constexpr auto unsafe = SurfaceFlagBits::RenderTarget |
+                                        SurfaceFlagBits::ShadowSource |
+                                        SurfaceFlagBits::Tracked | SurfaceFlagBits::Picked;
+                // Texture packs can replace guest images in both VRAM and
+                // FCRAM. Require a complete range inside a single allocation.
+                const u64 end = static_cast<u64>(surf.addr) + surf.size;
+                const bool in_vram =
+                    surf.addr >= Memory::VRAM_PADDR && end <= Memory::VRAM_PADDR_END;
+                const bool in_fcram =
+                    surf.addr >= Memory::FCRAM_PADDR && end <= Memory::FCRAM_N3DS_PADDR_END;
+                if (surf.size && end == surf.end && surf.size <= bytes_left &&
+                    (in_fcram || in_vram) && False(surf.flags & unsafe) &&
+                    surf.type != SurfaceType::Fill &&
+                    surf.invalid_regions.empty() &&
+                    dirty_regions.find(surf.GetInterval()) == dirty_regions.end() &&
+                    (False(surf.flags & SurfaceFlagBits::Custom) || surf.IsCustom())) {
+                    const auto* data = memory.GetPhysicalPointer(surf.addr);
+                    if (data) {
+                        keep.push_back({id, std::vector<u8>(data, data + surf.size)});
+                        bytes_left -= surf.size;
+                        surf.flags &= ~SurfaceFlagBits::Registered;
+                        surfaces.pop_back();
+                        continue;
+                    }
+                }
+                UnregisterSurface(id);
+            }
+        }
+        // ClearAll unmarks the retained pages before the old page table disappears.
+        ClearAll(false);
+        runtime.Finish();
+        RunGarbageCollector();
+        restore = [this, keep = std::move(keep)] {
+            for (const auto& value : keep) {
+                const auto& surf = slot_surfaces[value.id];
+                const auto* data = memory.GetPhysicalPointer(surf.addr);
+                if (data && std::memcmp(data, value.bytes.data(), value.bytes.size()) == 0) {
+                    RegisterSurface(value.id);
+                } else {
+                    SentenceSurface(value.id);
+                }
+            }
+        };
+    }
 
 #ifdef ENABLE_SURFACE_VIEWER
     void SetDebugTracking(bool enabled);

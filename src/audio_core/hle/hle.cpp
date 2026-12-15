@@ -524,6 +524,15 @@ DspHle::DspHle(Core::System& system, Memory::MemorySystem& memory, Core::Timing&
     : DspInterface(system), impl(std::make_unique<Impl>(*this, memory, timing)) {}
 DspHle::~DspHle() = default;
 
+void DspHle::DetachGuestForRewind() {
+    impl.reset(); // Unschedule the event before resetting Core::Timing.
+    ResetPendingCsnd();
+}
+
+void DspHle::AttachGuestForRewind(Memory::MemorySystem& memory, Core::Timing& timing) {
+    impl = std::make_unique<Impl>(*this, memory, timing);
+}
+
 u16 DspHle::RecvData(u32 register_number) {
     return impl->RecvData(register_number);
 }

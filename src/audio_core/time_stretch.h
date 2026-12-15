@@ -29,6 +29,13 @@ public:
     /// @returns Actual number of frames written to `out`
     std::size_t Process(const s16* in, std::size_t num_in, s16* out, std::size_t num_out);
 
+    // Queue real input at its native rate without reading back any output.
+    // Used only while the device is playing captured pre-restore samples.
+    void Prime(const s16* in, std::size_t count);
+    std::size_t Buffered() const;
+    std::size_t Ready() const;
+    std::size_t Skip(std::size_t count);
+
     void Clear();
 
     void Flush();

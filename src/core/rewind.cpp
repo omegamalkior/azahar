@@ -5,6 +5,7 @@
 // Local change (2026-12-11): rewind. See rewind.h.
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <new>
 #include <span>
 #include <string>
+#include "common/arch.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "common/rewind_diagnostic.h"
@@ -24,6 +26,7 @@
 #include "core/perf_stats.h"
 #include "audio_core/audio_types.h"
 #include "audio_core/dsp_interface.h"
+#include "audio_core/hle/hle.h"
 #include "core/rewind.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
@@ -96,6 +99,46 @@ bool TakeDirtyPages(u8* base, std::size_t size, std::vector<u32>& pages) {
 #else
     return false;
 #endif
+}
+
+// Write-watch tracks writes since the last successful snapshot. Separately
+// mark every undo page between that snapshot and the requested one.
+constexpr std::size_t FcramPages = Memory::FCRAM_N3DS_SIZE / PageSize;
+static_assert(FcramPages * PageSize == Memory::FCRAM_N3DS_SIZE);
+struct RestoreDelta {
+    const u8* tracked = nullptr;
+    bool retained = false;
+    std::bitset<FcramPages> undo;
+};
+static thread_local RestoreDelta restore;
+
+void RetainFcram(u8* base) {
+    restore.retained = base && base == restore.tracked;
+}
+
+void RestoreFcram(u8* base) {
+    constexpr auto size = Memory::FCRAM_N3DS_SIZE;
+    std::vector<u32> writes;
+    if (!restore.retained || base != restore.tracked ||
+        !TakeDirtyPages(base, size, writes)) {
+        std::memcpy(base, fcram_load_source, size);
+        return;
+    }
+    for (const auto page : writes) {
+        restore.undo.set(page);
+    }
+    // Coalesce consecutive pages. The bitset also bounds long restores to
+    // at most one copy of each page regardless of the number of undo steps.
+    for (std::size_t page = 0; page < FcramPages;) {
+        if (!restore.undo[page]) {
+            ++page;
+            continue;
+        }
+        const auto start = page;
+        while (++page < FcramPages && restore.undo[page]) {}
+        std::memcpy(base + start * PageSize, fcram_load_source + start * PageSize,
+                    (page - start) * PageSize);
+    }
 }
 
 } // namespace RewindMem
@@ -210,10 +253,16 @@ void Rewind::Clear(bool free_memory) {
     mode = Mode::Off;
     shown = nullptr;
     finishing = false;
+    prepared.reset();
+    preparing_entry.reset();
+    restore_textures = {};
+    next_step.reset();
+    preparing = pump_archive = can_prepare = picture_failed = false;
     if (free_memory) {
         shadow.reset();
         raw_archive = {};
         std::scoped_lock lock{queue_mutex};
+        buffered_entry.reset();
         buffer_pool.clear();
     }
 }
@@ -256,7 +305,8 @@ bool Rewind::Tick() {
 
     bool held = held_request;
     if (RewindDiagnostic::Enabled()) {
-        held = *reinterpret_cast<volatile u8*>(RewindDiagnostic::Buffer() + 8) != 0;
+        held = held || *reinterpret_cast<volatile u8*>(RewindDiagnostic::Buffer() + 8) != 0;
+        if (new_frame) RewindDiagnostic::Emit('J', frame);
         if (new_frame && frame % 30 == 0)
             RewindDiagnostic::Emit('F', frame);
     }
@@ -276,6 +326,15 @@ bool Rewind::Tick() {
     }
 
     if (!Settings::values.rewind_enabled.GetValue()) {
+        if (held_request) {
+            system.SetRewindHeld(false);
+        }
+        if (rewinding && mode == Mode::Video) {
+            // The sink can still be pulling the reverse FIFO. Perform the
+            // normal handoff while the selected snapshot and PCM are valid.
+            // Clear the history on the next tick after the restore finishes.
+            return TickVideoRewind(false, now);
+        }
         if (shadow || !entries.empty() || !video.empty()) {
             Clear(true);
         }
@@ -313,12 +372,22 @@ bool Rewind::Tick() {
         if (mode == Mode::Video) {
             rewinding = true;
             finishing = false;
+            prepared.reset();
+            next_step.reset();
+            preparing_entry.reset();
+            picture_failed = false;
+            can_prepare = PerfStats::vblank_rate_multiplier.load() == 2 &&
+                          system.GPU().SupportsRewindPreparation() &&
+                          dynamic_cast<AudioCore::DspHle*>(&system.DSP()) &&
+                          system.DSP().RewindUsesFifo() && test_start < 0;
             shown = nullptr;
             shown_count = 0;
             gran_left = 0;
             audio_cursor = audio_pushed = audio_nonzero = 0;
             RewindDiagnostic::Emit('B', audio_total);
-            system.DSP().RewindOutput(true);
+            // For queued output, switch direction with the first actual
+            // reverse block so an intervening callback never sees an empty FIFO.
+            if (!system.DSP().RewindUsesFifo()) system.DSP().RewindOutput(true);
             play_pos = play_time;
             LOG_INFO(Core, "Rewind: on, playing back from {:.2f} s ({} video frames, {} snapshots)",
                      play_time, video.size(), entries.size());
@@ -459,6 +528,7 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
     {
         std::scoped_lock lock{queue_mutex};
         if (!buffer_pool.empty()) {
+            buffered_entry.reset();
             raw_archive = std::move(buffer_pool.back());
             buffer_pool.pop_back();
         }
@@ -468,12 +538,15 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
     }
     RewindMem::skip_fcram_on_save = true;
     RewindMem::compact_archive = true;
+    Memory::RewindTableSet page_tables;
+    Memory::rewind_tables = &page_tables;
     system.rewind_serializing = true;
     try {
         system.SerializeRaw(raw_archive);
     } catch (const std::exception& e) {
         RewindMem::compact_archive = false;
         RewindMem::skip_fcram_on_save = false;
+        Memory::rewind_tables = nullptr;
         system.rewind_serializing = false;
         LOG_ERROR(Core, "Rewind: snapshot failed: {}", e.what());
         Clear(false);
@@ -483,7 +556,13 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
     RewindMem::skip_fcram_on_save = false;
     system.rewind_serializing = false;
 
+    Memory::rewind_tables = nullptr;
     auto entry = std::make_shared<Entry>();
+#if CITRA_ARCH(x86_64)
+    if (Settings::values.use_cpu_jit && system.GPU().SupportsRewindPreparation()) {
+        entry->tables = std::move(page_tables.original);
+    }
+#endif
     entry->time = now;
     entry->t = play_time;
     {
@@ -509,10 +588,11 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
             entry->archive = std::move(z);
             entry->archive_compressed = true;
         }
-        // Give the (already touched) buffer back for the next snapshot.
-        raw.clear();
+        // The existing recycling pool can also serve the most recent snapshot.
+        // The next SerializeRaw clears the vector before writing to it.
         std::scoped_lock lock{queue_mutex};
         if (buffer_pool.size() < 2) {
+            buffered_entry = entry;
             buffer_pool.push_back(std::move(raw));
         }
     });
@@ -564,6 +644,12 @@ void Rewind::EnforceLimits() {
     std::size_t total = 0;
     for (const auto& e : entries) {
         total += e->Bytes();
+        // make_shared can put a page table and its weak control block in
+        // the same allocation. Do not pin a retired process's large table
+        // for the entire recording. Preserve indices for deserialization.
+        for (auto& table : e->tables) {
+            if (table.expired()) table.reset();
+        }
     }
     // Restoring or pausing advances wall time while game history stands still.
     // Expire snapshots on the same timeline as the recorded video.
@@ -621,14 +707,29 @@ bool Rewind::LoadEntry(std::size_t index) {
         queue_cv.notify_one();
     }
     const auto t0 = Clock::now();
+    RewindMem::restore = {};
+    RewindMem::restore.tracked = tracked_fcram;
+    // The worker is idle and cannot start a new job while we own queue_mutex.
+    auto ready = std::move(next_step);
+    if (ready && (!ready->valid || index + 2 != entries.size() ||
+                  ready->upper.lock() != entries.back() ||
+                  ready->lower.lock() != entries[index])) {
+        ready.reset();
+    }
     while (entries.size() - 1 > index) {
         const auto& older = entries[entries.size() - 2];
         if (older->has_undo && !older->undo_pages.empty()) {
-            std::vector<u8> raw = older->undo_compressed
-                                      ? Common::Compression::DecompressDataZSTD(older->undo)
-                                      : older->undo;
+            std::vector<u8> raw;
+            if (ready) {
+                raw = std::move(ready->undo);
+            } else {
+                raw = older->undo_compressed
+                          ? Common::Compression::DecompressDataZSTD(older->undo)
+                          : older->undo;
+            }
             const std::size_t n = std::min(older->undo_pages.size(), raw.size() / PageSize);
             for (std::size_t i = 0; i < n; i++) {
+                RewindMem::restore.undo.set(older->undo_pages[i]);
                 std::memcpy(shadow.get() + older->undo_pages[i] * PageSize,
                             raw.data() + i * PageSize, PageSize);
             }
@@ -639,30 +740,96 @@ bool Rewind::LoadEntry(std::size_t index) {
     target->has_undo = false;
     target->undo.clear();
     target->undo_pages.clear();
-    std::vector<u8> arc = target->archive_compressed
-                              ? Common::Compression::DecompressDataZSTD(target->archive)
-                              : target->archive;
-    // The archive copy and FCRAM undo are now independent of the encoder.
+    std::vector<u8> arc;
+    if (ready) {
+        arc = std::move(ready->archive);
+    } else if (!buffer_pool.empty() && buffered_entry.lock() == target) {
+        arc = std::move(buffer_pool.back());
+        buffer_pool.pop_back();
+        buffered_entry.reset();
+    } else {
+        arc = target->archive_compressed
+                  ? Common::Compression::DecompressDataZSTD(target->archive)
+                  : target->archive;
+    }
+    // Decode one step ahead during the current load. Never queue a chain,
+    // wait on future input, or decompress unbounded data in the background.
+    bool queued = false;
+    if (preparing && !finishing && index > 0 && jobs.empty()) {
+        const auto& lower = entries[index - 1];
+        if (lower->has_undo && lower->archive_compressed && lower->undo_compressed) {
+            const auto bytes = Common::Compression::GetDecompressedSize(lower->archive);
+            const auto undo_bytes = Common::Compression::GetDecompressedSize(lower->undo);
+            if (bytes > 0 && bytes <= (32u << 20) && undo_bytes <= (12u << 20) &&
+                undo_bytes == lower->undo_pages.size() * PageSize &&
+                lower->archive.size() + lower->undo.size() <= (12u << 20)) {
+                next_step = std::make_shared<DecodedStep>();
+                next_step->upper = target;
+                next_step->lower = lower;
+                jobs.emplace_back([weak = std::weak_ptr{next_step}, data = lower->archive,
+                                   undo = lower->undo, bytes, undo_bytes] {
+                    if (const auto slot = weak.lock()) {
+                        try {
+                            slot->archive = Common::Compression::DecompressDataZSTD(data);
+                            slot->undo = Common::Compression::DecompressDataZSTD(undo);
+                            slot->valid = slot->archive.size() == bytes &&
+                                          slot->undo.size() == undo_bytes;
+                        } catch (const std::bad_alloc&) {
+                            slot->valid = false;
+                        }
+                    }
+                });
+                queued = true;
+            }
+        }
+    }
     queue_lock.unlock();
+    if (queued) queue_cv.notify_one();
+
     const auto t1 = Clock::now();
     RewindMem::fcram_load_source = shadow.get();
     RewindMem::compact_archive = true;
+    Memory::RewindTableSet page_tables;
+    page_tables.original = target->tables;
+    Memory::rewind_tables = &page_tables;
     system.rewind_loading = true;
     bool ok = true;
     try {
         system.DeserializeRaw(arc.data(), arc.size());
         system.Memory().RewindUncacheAll();
+        if (restore_textures) {
+            auto restore = std::move(restore_textures);
+            restore_textures = {};
+            restore();
+        }
     } catch (const std::exception& e) {
         LOG_ERROR(Core, "Rewind: load failed: {}", e.what());
         ok = false;
     }
+    Memory::rewind_tables = nullptr;
     system.rewind_loading = false;
     RewindMem::fcram_load_source = nullptr;
+    RewindMem::restore = {};
     RewindMem::compact_archive = false;
-    capture_registered = false; // the load made a new renderer
+    capture_registered = false; // old readbacks were retired during load
     if (!ok) {
         Clear(false);
         return false;
+    }
+    // A short second rewind can select this same snapshot before a new
+    // one is made. Keep its original bytes in the existing two-buffer pool.
+    // The identity is only valid for the pool's last element, under the
+    // queue lock. A displaced buffer can be large, retire it off the CPU.
+    {
+        std::scoped_lock lock{queue_mutex};
+        if (buffer_pool.size() == 2) {
+            auto drop = std::make_shared<std::vector<u8>>(std::move(buffer_pool.back()));
+            buffer_pool.pop_back();
+            jobs.emplace_back([drop = std::move(drop)]() mutable { drop.reset(); });
+            queue_cv.notify_one();
+        }
+        buffered_entry = target;
+        buffer_pool.push_back(std::move(arc));
     }
     tracked_fcram = system.Memory().GetFCRAMPointer(0);
     RewindMem::TakeDirtyPages(system.Memory().GetFCRAMPointer(0), FcramSize, dirty);
@@ -792,7 +959,7 @@ void Rewind::TruncateAudio(u64 cursor) {
     audio_first = std::min(audio_first, audio_total);
 }
 
-void Rewind::ReleaseAudio(u64 start) {
+void Rewind::ReleaseAudio(u64 start, bool allow_stretch) {
     if (!system.DSP().RewindUsesFifo()) {
         system.DSP().RewindOutput(false);
         return;
@@ -800,8 +967,17 @@ void Rewind::ReleaseAudio(u64 start) {
     // Only copy retained forward PCM, at most eight seconds. The destination
     // is independent of ring rewrites while the restored game restarts.
     std::vector<std::array<s16, 2>> forward;
+    const u64 resume = start;
+    std::size_t lead = 0;
     {
         std::scoped_lock lock{audio_mutex};
+        if (!allow_stretch && start >= audio_first && start <= audio_total) {
+            // The DSP has already generated samples which the output queue
+            // has not played yet. Start at the original audible position.
+            lead = static_cast<std::size_t>(std::min<u64>(
+                system.DSP().RewindLatency(), start - audio_first));
+            start -= lead;
+        }
         if (start >= audio_first && start < audio_total) {
             const auto count = static_cast<std::size_t>(
                 std::min<u64>(audio_total - start, 8 * AudioCore::native_sample_rate));
@@ -813,8 +989,8 @@ void Rewind::ReleaseAudio(u64 start) {
             forward.insert(forward.end(), audio_ring.begin(), audio_ring.begin() + (count - first));
         }
     }
-    RewindDiagnostic::Emit('R', start);
-    rewind_handoff = system.DSP().ReleaseForward(std::move(forward));
+    RewindDiagnostic::Emit('R', resume);
+    rewind_handoff = system.DSP().ReleaseForward(std::move(forward), allow_stretch, lead);
 }
 
 // Both clocks use game seconds per second of rewind.
@@ -985,6 +1161,21 @@ void Rewind::OnVideoFrame(const u8* pixels, u32 width, u32 height) {
     }
     vf->width = width;
     vf->height = height;
+    if (RewindDiagnostic::Enabled()) {
+        u64 hash = 14695981039346656037ull;
+        u64 brightness = 0;
+        for (size_t y = 0; y < height; y += 5) {
+            for (size_t x = 0; x < width; x += 5) {
+                const auto* rgb = pixels + (y * width + x) * 4;
+                for (size_t c = 0; c < 3; ++c) {
+                    hash = (hash ^ rgb[c]) * 1099511628211ull;
+                    brightness += rgb[c];
+                }
+            }
+        }
+        const u64 sample[] = {vf->audio_pos, brightness, width, height};
+        RewindDiagnostic::Emit('C', hash, sample, sizeof(sample));
+    }
     {
         std::scoped_lock lock{queue_mutex};
         if (!pixel_pool.empty()) {
@@ -1075,6 +1266,7 @@ bool Rewind::ShowVideoAt(double pos, double stop_at, double elapsed) {
     // the selected picture's timestamp, before blocking on the renderer.
     if (changed_frame && !finishing && system.DSP().RewindUsesFifo()) {
         PlayAudio(stop_at, elapsed);
+        if (audio_pushed == 0) system.DSP().RewindOutput(true);
     }
     if (indicator) {
         DrawRewindText(show_buf.data(), vf->width, vf->height);
@@ -1100,6 +1292,59 @@ bool Rewind::ShowVideoAt(double pos, double stop_at, double elapsed) {
     return presented;
 }
 
+std::size_t Rewind::SnapshotAt(double pos) const {
+    std::size_t index = 0;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i]->t <= pos) {
+            index = i;
+        } else {
+            // The prior floor-only choice could skip almost an extra second
+            // on release. The nearest recorded state minimizes that jump.
+            if (can_prepare && i && entries[i]->t - pos < pos - entries[i - 1]->t) {
+                index = i;
+            }
+            break;
+        }
+    }
+    return index;
+}
+
+void Rewind::OnRelease(double pos) {
+    finishing = true;
+    const auto target = entries.empty() ? nullptr : entries[SnapshotAt(pos)];
+    play_floor = target ? target->t : play_pos;
+    const bool ready = target && (prepared.lock() == target || preparing_entry.lock() == target);
+    ReleaseAudio(target ? target->audio_pos : shown_audio_pos, !ready && !can_prepare);
+}
+
+// Called on the emulation thread only, between independent archive sections.
+// The CPU is stopped, the Vulkan window and the host audio stream are still live.
+void Rewind::ServiceArchive(bool held) {
+    if (pump_archive) PumpDuringRestore(held);
+}
+
+void Rewind::PumpDuringRestore(bool held) {
+    if (!preparing || finishing || picture_failed) return;
+    if (RewindDiagnostic::Enabled()) {
+        held = held || *reinterpret_cast<volatile u8*>(RewindDiagnostic::Buffer() + 8) != 0;
+    }
+    const auto now = Clock::now();
+    const double dt = std::chrono::duration<double>(now - last_step).count();
+    if (held && dt < 0.001) return;
+    last_step = now;
+    play_pos = std::max(preparing_floor, play_pos - dt * RewindSpeed);
+    if (!held) {
+        OnRelease(play_pos);
+        play_pos = play_floor;
+    }
+    const auto previous = shown_count;
+    if (!ShowVideoAt(play_pos, finishing ? play_floor : preparing_floor, dt)) {
+        picture_failed = true;
+        return;
+    }
+    if (!finishing && shown_count == previous) PlayAudio(preparing_floor, dt);
+}
+
 bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
     // dt of this tick, at 2x, backwards.
     const double dt = last_step.time_since_epoch().count() != 0 && shown_count != 0
@@ -1116,19 +1361,12 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
         // Include the final tick. The first presentation may have blocked
         // until release, leaving play_pos at the original game position.
         const double release_pos = std::max(floor_t, play_pos - dt * RewindSpeed);
-        finishing = true;
-        std::size_t index = 0;
-        for (std::size_t i = 0; i < entries.size(); i++) {
-            if (entries[i]->t <= release_pos) {
-                index = i;
-            }
-        }
-        play_floor = entries.empty() ? play_pos : entries[index]->t;
-        // Switch on the release tick, before video catch-up or deserialization.
-        ReleaseAudio(entries.empty() ? shown_audio_pos : entries[index]->audio_pos);
+        OnRelease(release_pos);
     }
     const double stop_at = finishing ? play_floor : floor_t;
-    play_pos = std::max(stop_at, play_pos - dt * RewindSpeed);
+    // On release the audio is already playing from the selected snapshot.
+    // Present its picture now instead of continuing backwards over that audio.
+    play_pos = finishing ? play_floor : std::max(stop_at, play_pos - dt * RewindSpeed);
     const auto previous_count = shown_count;
     if (!ShowVideoAt(play_pos, stop_at, dt)) {
         LOG_WARNING(Core, "Rewind: the renderer cannot show recorded frames; stepping instead");
@@ -1146,6 +1384,29 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
     if (!finishing && (shown_count == previous_count || !system.DSP().RewindUsesFifo())) {
         PlayAudio(stop_at, dt);
     }
+    // The nearest selected state can only move backwards during a hold.
+    // Prime it only while there is time left before the next midpoint.
+    if (can_prepare && held && !finishing && !entries.empty() && !picture_failed) {
+        const auto index = SnapshotAt(play_pos);
+        const auto target = entries[index];
+        const double edge = index == 0 ? floor_t : (target->t + entries[index - 1]->t) * 0.5;
+        const double until_change = (play_pos - edge) / RewindSpeed;
+        if (prepared.lock() != target && (index == 0 || until_change > 0.060) &&
+            !system.Kernel().AreAsyncOperationsPending()) {
+            preparing_floor = floor_t;
+            preparing_entry = target;
+            preparing = true;
+            const bool loaded = LoadEntry(index);
+            pump_archive = preparing = false;
+            preparing_entry.reset();
+            if (!loaded) {
+                can_prepare = false;
+                if (entries.empty()) return false;
+            } else {
+                prepared = target;
+            }
+        }
+    }
     if (finishing && play_pos <= play_floor) {
         std::size_t index = 0;
         for (std::size_t i = 0; i < entries.size(); i++) {
@@ -1155,19 +1416,46 @@ bool Rewind::TickVideoRewind(bool held, Clock::time_point now) {
         }
         const double from = play_time;
         const u32 frames = shown_count;
-        const bool ok = LoadEntry(index);
+        const bool ready = !entries.empty() && prepared.lock() == entries[index];
+        if (ready && rewind_handoff) {
+            system.DSP().AdoptForward(std::move(rewind_handoff));
+        }
+        const bool ok = ready || LoadEntry(index);
         if (ok || entries.empty()) {
             rewind_handoff.reset();
             if (ok) {
+                // Timing::ResetForRewind uses the user's ordinary speed. The
+                // loaded mode can differ from the one at the start of rewind.
+                // Apply the title handshake now, not one presentation later.
+                system.GPU().UpdateFrameTiming();
                 play_time = entries.back()->t;
-                std::scoped_lock lock{entries_mutex};
-                while (!video.empty() && video.back()->t > play_time) {
-                    video_bytes -= std::min(video_bytes, video.back()->data.size());
-                    video.pop_back();
+                // Several seconds of compressed frames may be retired at
+                // once. Remove them immediately, free their storage on the
+                // existing compression worker, outside both queue locks.
+                std::vector<std::shared_ptr<VideoFrame>> retired;
+                {
+                    std::scoped_lock lock{entries_mutex};
+                    while (!video.empty() && video.back()->t > play_time) {
+                        video_bytes -= std::min(video_bytes, video.back()->data.size());
+                        retired.emplace_back(std::move(video.back()));
+                        video.pop_back();
+                    }
+                }
+                // A decoded hint can own another full archive. Its generation
+                // ends here, but releasing those pages must not delay the CPU.
+                if (!retired.empty() || next_step) {
+                    Enqueue([retired = std::move(retired),
+                             unused = std::move(next_step)]() mutable {
+                        unused.reset();
+                        retired.clear();
+                    });
                 }
                 // Snapshot audio positions are independent of video retention.
                 TruncateAudio(entries.back()->audio_pos);
             }
+            prepared.reset();
+            next_step.reset();
+            can_prepare = false;
             rewinding = false;
             finishing = false;
             loaded_this_hold = false;

@@ -253,6 +253,9 @@ public:
 
     ~Timing() {};
 
+    /// Clear the old guest timeline before services register events on restore.
+    void ResetForRewind(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks);
+
     /**
      * Returns the event_type identifier. if name is not unique, it will assert.
      */

@@ -3,6 +3,9 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #pragma once
+
+#include <algorithm>
+#include <stdexcept>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -200,19 +203,78 @@ private:
                 ar & count;
                 ar & mem;
                 ar & off;
-                for (u32 k = 0; k < count && i + k < n; k++) {
-                    pointers.refs[i + k] =
-                        mem ? MemoryRef(mem, off + u64(k) * CITRA_PAGE_SIZE) : MemoryRef();
+                if (!count || count > n - i) {
+                    throw std::runtime_error("Invalid rewind page run");
                 }
-                i += count;
-            }
-            for (std::size_t k = 0; k < PAGE_TABLE_NUM_ENTRIES; k++) {
-                pointers.raw[k] = pointers.refs[k].GetPtr();
+                const auto end = i + count;
+                if (!mem) {
+                    // The raw mirror is null on unmapped pages. Skip writing
+                    // identical empty references across most of the 4 GiB VA.
+                    for (; i < end; ++i) {
+                        if (pointers.raw[i]) {
+                            pointers[i] = MemoryRef{};
+                        }
+                    }
+                } else {
+                    for (; i < end; ++i, off += CITRA_PAGE_SIZE) {
+                        pointers[i] = MemoryRef(mem, off);
+                    }
+                }
             }
         }
     }
     friend class boost::serialization::access;
 };
+
+// Only the internal, in-process archive uses this path. Each snapshot keeps
+// weak references, never owning any guest page tables or extending their life.
+struct RewindTableSet {
+    bool reuse = false;
+    bool loading_objects = false;
+    std::vector<std::weak_ptr<PageTable>> original;
+    std::vector<std::shared_ptr<PageTable>> active;
+};
+extern thread_local RewindTableSet* rewind_tables;
+
+template <class Archive>
+void SerializeTable(Archive& ar, std::shared_ptr<PageTable>& table) {
+    auto* ctx = rewind_tables;
+    if (!ctx) {
+        ar & table;
+        return;
+    }
+    u32 index = 0;
+    if constexpr (Archive::is_saving::value) {
+        if (table) {
+            const auto it = std::find(ctx->active.begin(), ctx->active.end(), table);
+            index = 1 + static_cast<u32>(it - ctx->active.begin());
+        }
+    }
+    ar & index;
+    if (!index) {
+        table.reset();
+        return;
+    }
+    if (index <= ctx->active.size()) {
+        table = ctx->active[index - 1];
+        return;
+    }
+    if (index != ctx->active.size() + 1) {
+        throw std::runtime_error("Invalid rewind page table index");
+    }
+    if constexpr (Archive::is_loading::value) {
+        table = ctx->reuse && index <= ctx->original.size()
+                    ? ctx->original[index - 1].lock()
+                    : std::shared_ptr<PageTable>{};
+        if (!table) {
+            table = std::make_shared<PageTable>();
+        }
+    } else {
+        ctx->original.emplace_back(table);
+    }
+    ctx->active.push_back(table);
+    ar & *table;
+}
 
 /// Physical memory regions as seen from the ARM11
 enum : PAddr {
@@ -340,6 +402,7 @@ public:
     /// Local change (2026-12-11): after a rewind load (taken without the rasterizer flush), mark
     /// every page uncached again, as the new rasterizer cache is empty.
     void RewindUncacheAll();
+    void ResetForRewind();
 
     explicit MemorySystem(Core::System& system);
     ~MemorySystem();

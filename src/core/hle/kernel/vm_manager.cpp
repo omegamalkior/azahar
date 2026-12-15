@@ -53,7 +53,13 @@ void VirtualMemoryArea::serialize(Archive& ar, const unsigned int) {
 SERIALIZE_IMPL(VirtualMemoryArea)
 
 VMManager::VMManager(Memory::MemorySystem& memory, Kernel::Process& proc)
-    : page_table(std::make_shared<Memory::PageTable>()), memory(memory), process(proc) {
+    : memory(memory), process(proc) {
+    if (Memory::rewind_tables && Memory::rewind_tables->loading_objects) {
+        // The loader supplies this process's table, address map and lock
+        // before any guest work. The table list is restored by MemorySystem.
+        return;
+    }
+    page_table = std::make_shared<Memory::PageTable>();
     Reset();
 }
 
@@ -397,7 +403,10 @@ ResultVal<std::vector<std::pair<MemoryRef, u32>>> VMManager::GetBackingBlocksFor
 template <class Archive>
 void VMManager::serialize(Archive& ar, const unsigned int) {
     ar & vma_map;
-    ar & page_table;
+    Memory::SerializeTable(ar, page_table);
+    if (Memory::rewind_tables && !page_table) {
+        throw std::runtime_error("Missing process table in rewind");
+    }
     if (Archive::is_loading::value) {
         is_locked = true;
     }

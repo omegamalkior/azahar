@@ -30,6 +30,10 @@ public:
     explicit DspHle(Core::System& system, Memory::MemorySystem& memory, Core::Timing& timing);
     ~DspHle();
 
+    /// Rebuild guest DSP events without disturbing the active reverse stream.
+    void DetachGuestForRewind();
+    void AttachGuestForRewind(Memory::MemorySystem& memory, Core::Timing& timing);
+
     u16 RecvData(u32 register_number) override;
     bool RecvDataIsReady(u32 register_number) const override;
     void SendData(u32 register_number, u16 value) override;

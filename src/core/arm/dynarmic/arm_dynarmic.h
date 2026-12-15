@@ -30,6 +30,10 @@ public:
                           Core::ExclusiveMonitor& exclusive_monitor_);
     ~ARM_Dynarmic() override;
 
+    void DetachForRewind();
+    void AttachForRewind(std::shared_ptr<Core::Timing::Timer> next_timer);
+    void VerifyRewindCode();
+
     void Run() override;
     void Step() override;
 

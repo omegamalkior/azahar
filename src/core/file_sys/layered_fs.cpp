@@ -13,6 +13,10 @@
 #include "common/swap.h"
 #include "core/file_sys/layered_fs.h"
 #include "core/file_sys/patch.h"
+#include "core/memory.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 SERIALIZE_EXPORT_IMPL(FileSys::LayeredFS)
 
@@ -139,17 +143,73 @@ std::string LayeredFS::ReadName(u32 offset, u32 name_length) {
     return Common::UTF16ToUTF8(name);
 }
 
+namespace {
+struct ReplacementInfo {
+    std::string name;
+    bool directory;
+    u64 size;
+};
+
+using VisitReplacement = std::function<bool(const std::string&, const ReplacementInfo&)>;
+
+bool VisitReplacements(const std::string& dir, const VisitReplacement& visit) {
+    const auto inspect = [&](const std::string& name) {
+        const auto path = dir + name;
+        const bool directory = FileUtil::IsDirectory(path + DIR_SEP);
+        return ReplacementInfo{name, directory, directory ? 0 : FileUtil::GetSize(path)};
+    };
+#ifdef _WIN32
+    if (Memory::rewind_tables && Memory::rewind_tables->loading_objects) {
+        // Same search and enumeration order as FileUtil::ListDirectoryEntries.
+        // Keep the returned metadata instead of making four more queries/file.
+        // Reparse targets still need the original path-based inspection.
+        const auto search = Common::UTF8ToUTF16W(dir + "\\*");
+        WIN32_FIND_DATAW item{};
+        const HANDLE handle = FindFirstFileW(search.c_str(), &item);
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        std::vector<ReplacementInfo> entries;
+        try {
+            do {
+                const auto name = Common::UTF16ToUTF8(item.cFileName);
+                if (name == "." || name == "..") continue;
+                if (item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    entries.push_back(inspect(name));
+                } else {
+                    const auto bytes = (static_cast<u64>(item.nFileSizeHigh) << 32) |
+                                       item.nFileSizeLow;
+                    entries.push_back({name, (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                                       bytes});
+                }
+            } while (FindNextFileW(handle, &item));
+        } catch (...) {
+            FindClose(handle);
+            throw;
+        }
+        FindClose(handle);
+        for (const auto& entry : entries) {
+            if (!visit(dir, entry)) return false;
+        }
+        return true;
+    }
+#endif
+    return FileUtil::ForeachDirectoryEntry(nullptr, dir,
+        [&](u64*, const std::string& path, const std::string& name) {
+            return visit(path, inspect(name));
+        });
+}
+} // namespace
+
 void LayeredFS::LoadRelocations() {
     if (!FileUtil::Exists(patch_path)) {
         return;
     }
 
-    const FileUtil::DirectoryEntryCallable callback =
-        [this, &callback]([[maybe_unused]] u64* num_entries_out, const std::string& directory,
-                          const std::string& virtual_name) {
+    const VisitReplacement callback =
+        [this, &callback](const std::string& directory, const ReplacementInfo& item) {
+            const auto& virtual_name = item.name;
             auto* parent = directory_path_map.at(directory.substr(patch_path.size() - 1));
 
-            if (FileUtil::IsDirectory(directory + virtual_name + DIR_SEP)) {
+            if (item.directory) {
                 const auto path =
                     (directory + virtual_name + DIR_SEP).substr(patch_path.size() - 1);
                 if (!directory_path_map.count(path)) { // Add this directory
@@ -161,8 +221,7 @@ void LayeredFS::LoadRelocations() {
                     parent->directories.emplace_back(std::move(child_dir));
                     LOG_INFO(Service_FS, "LayeredFS created directory {}", path);
                 }
-                return FileUtil::ForeachDirectoryEntry(nullptr, directory + virtual_name + DIR_SEP,
-                                                       callback);
+                return VisitReplacements(directory + virtual_name + DIR_SEP, callback);
             }
 
             const auto path = (directory + virtual_name).substr(patch_path.size() - 1);
@@ -179,12 +238,12 @@ void LayeredFS::LoadRelocations() {
             auto* file = file_path_map.at(path);
             file->relocation.type = 1;
             file->relocation.replace_file_path = directory + virtual_name;
-            file->relocation.size = FileUtil::GetSize(directory + virtual_name);
+            file->relocation.size = item.size;
             LOG_INFO(Service_FS, "LayeredFS replacement file in use for {}", path);
             return true;
         };
 
-    FileUtil::ForeachDirectoryEntry(nullptr, patch_path, callback);
+    VisitReplacements(patch_path, callback);
 }
 
 void LayeredFS::LoadExtRelocations() {

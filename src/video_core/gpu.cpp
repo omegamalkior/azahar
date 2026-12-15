@@ -645,7 +645,7 @@ constexpr VAddr OOT3D_REQ_ADDR = 0x00630FF8;
 constexpr u32 OOT3D_REQ_MAGIC = 0x30323146; // "F120"
 constexpr VAddr OOT3D_ACK_ADDR = 0x00630FFC;
 constexpr u32 OOT3D_ACK_MAGIC = 0x30323141; // "A120"
-constexpr u32 OOT3D_120HZ_CPU_PERCENT = 200; // emulated CPU clock while the 120 Hz mode is active
+constexpr u32 OOT3D_120HZ_CPU_PERCENT = 220; // emulated CPU clock while the 120 Hz mode is active
 
 bool UpdateOoT3D120HzMode(Core::System& system, Memory::MemorySystem& memory, bool was_active) {
     const Kernel::Process* app = nullptr;

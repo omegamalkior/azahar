@@ -661,6 +661,10 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
     });
     const auto t2 = Clock::now();
     EnforceLimits();
+    // Re-evaluate the capture rate once per snapshot, outside the renderer callback.
+    if (Settings::GetWorkingGraphicsAPI() == Settings::GraphicsAPI::Vulkan) {
+        capture_registered = false;
+    }
 
     const double ms = Ms(t2 - t0);
     if (RewindDiagnostic::Enabled()) {
@@ -961,11 +965,33 @@ bool Rewind::LoadEntry(std::size_t index) {
 
 void Rewind::RegisterCapture() {
     capture_registered = true;
-    // Game frames come at up to 120 a second in this build. Every 6th (20 a second) still gives
-    // 40 frames a second when played back at 2x; 360 lines keep the copy cheap.
+    u32 stride = 6;
+    if (PerfStats::vblank_rate_multiplier.load() == 2 &&
+        Settings::GetWorkingGraphicsAPI() == Settings::GraphicsAPI::Vulkan) {
+        // At 2x reverse, a picture every two guest frames gives 120 pictures per second.
+        // Reserve half the history budget for state data and encoding in progress.
+        const auto seconds = std::max<u32>(2, Settings::values.rewind_max_seconds.GetValue());
+        const double budget = Settings::values.rewind_memory_mb.GetValue() * 524288.0;
+        std::scoped_lock lock{entries_mutex};
+        std::size_t samples = 0, bytes = 0, pending = 0;
+        for (auto it = video.rbegin(); it != video.rend() && samples + pending < 32; ++it) {
+            if ((*it)->encoded) {
+                bytes += (*it)->data.capacity();
+                ++samples;
+            } else {
+                ++pending;
+            }
+        }
+        if (samples >= 8 && pending <= 3 && bytes && video_bytes < budget) {
+            const double projected = (seconds + 1.0) * 60.0 * bytes / samples;
+            if (projected <= budget) {
+                stride = 2;
+            }
+        }
+    }
     system.GPU().Renderer().SetRewindCapture(
         [this](const u8* pixels, u32 width, u32 height) { OnVideoFrame(pixels, width, height); },
-        360, 6);
+        360, stride);
 }
 
 // Pixels are stored as a luma plane and two half-size chroma planes, each row as differences
@@ -1311,6 +1337,10 @@ void Rewind::OnVideoFrame(const u8* pixels, u32 width, u32 height) {
         std::vector<u8> raw, planes;
         EncodeFrame(vf->data.data(), vf->width, vf->height, planes);
         auto z = Common::Compression::CompressDataZSTD(planes, 1);
+        // Release unused input-sized storage before publishing the compressed picture.
+        if (PerfStats::vblank_rate_multiplier.load() == 2 && z.capacity() - z.size() > 16384) {
+            z.shrink_to_fit();
+        }
         {
             std::scoped_lock lock{entries_mutex};
             raw = std::move(vf->data);

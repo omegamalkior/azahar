@@ -19,7 +19,10 @@
 #include "common/zstd_compression.h"
 #include "core/core.h"
 #include "common/settings.h"
+#include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/process.h"
 #include "core/memory.h"
+#include "core/rewind_image.h"
 #include "core/perf_stats.h"
 #include "core/rewind.h"
 #include "core/loader/loader.h"
@@ -361,13 +364,14 @@ public:
     // These banks cannot change during a synchronous rewind save. Check
     // their zero blocks alongside the timing, CPU and service archives.
     // Keep the original span order and only reuse a scan of the exact bank.
-    void ScanBanks(Memory::MemorySystem& memory) {
+    void ScanBanks(Memory::MemorySystem& memory, RewindMem::ImageComparison& comparison) {
         vram = memory.GetPhysicalPointer(Memory::VRAM_PADDR);
         if (Settings::values.is_new_3ds.GetValue()) {
             extra = memory.GetPhysicalPointer(Memory::N3DS_EXTRA_RAM_PADDR);
         }
         try {
-            scan_banks = std::async(std::launch::async, [this] {
+            scan_banks = std::async(std::launch::async, [this, &comparison] {
+                comparison.Compare();
                 const auto scan = [](const u8* p, auto& mask) {
                     if (!p) return;
                     for (auto& zero : mask) {
@@ -520,9 +524,21 @@ private:
 
 void System::SerializeRaw(std::vector<u8>& out) const {
     out.clear();
+    const bool prepare = rewind_serializing && PerfStats::vblank_rate_multiplier.load() == 2;
+    // The first archive initializes program_image on this thread. Only compare
+    // a previously populated image, and keep the exact CodeSet alive until
+    // the buffer joins its scanner, including on exceptional exits.
+    const auto* saved = Memory::rewind_tables ? Memory::rewind_tables->program_image : nullptr;
+    std::shared_ptr<Kernel::CodeSet> source;
+    if (prepare && saved && !saved->empty() && kernel) {
+        if (const auto current = kernel->GetCurrentProcess()) {
+            source = current->codeset;
+        }
+    }
+    RewindMem::ImageComparison comparison{source ? &source->memory : nullptr, saved};
     VectorOutBuf buf{out};
-    if (rewind_serializing && PerfStats::vblank_rate_multiplier.load() == 2) {
-        buf.ScanBanks(*memory);
+    if (prepare) {
+        buf.ScanBanks(*memory, comparison);
     }
     std::ostream os{&buf};
     {

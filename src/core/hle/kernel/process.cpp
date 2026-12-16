@@ -28,6 +28,8 @@
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/loader/loader.h"
 #include "core/memory.h"
+#include "core/rewind_image.h"
+#include "common/rewind_diagnostic.h"
 
 SERIALIZE_EXPORT_IMPL(Kernel::AddressMapping)
 SERIALIZE_EXPORT_IMPL(Kernel::Process)
@@ -98,7 +100,10 @@ void CodeSet::serialize(Archive& ar, const unsigned int) {
                 memory.size() <= (12u << 20)) {
                 *image = memory;
             }
-            shared = !image->empty() && memory == *image;
+            // Never wait for the worker or assume equality from size or identity.
+            const bool verified = Core::RewindMem::ImageComparison::Verified(memory, *image);
+            shared = verified || (!image->empty() && memory == *image);
+            RewindDiagnostic::Emit('z', verified ? 1 : 0);
         }
         ar & shared;
         if (!shared) {

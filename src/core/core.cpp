@@ -256,6 +256,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     // Local change (2026-12-11): rewind snapshots / hold-to-rewind (core/rewind.cpp).
     if (save_state_request_status == SaveStateStatus::NONE) {
         if (!rewind) {
+            // Keep the loader image and scratch buffers local to this session.
             rewind = std::make_unique<Rewind>(*this);
         }
         rewind->SetHeld(rewind_held);
@@ -1145,7 +1146,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         ar&* cpu_cores[i].get();
     }
     rw_mark(1);
-    // Construct no temporary 1M-entry page tables while Boost restores
+    // Skip temporary 1M-entry page tables while Boost restores
     // Process objects. The actual mappings and registrations are serialized.
     if (rewind_loading && Memory::rewind_tables && Memory::rewind_tables->reuse) {
         Memory::rewind_tables->loading_objects = true;

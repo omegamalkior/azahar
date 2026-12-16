@@ -216,6 +216,11 @@ private:
         bool valid = false;
     };
     std::shared_ptr<DecodedStep> next_step;
+
+    // Returned by the compression worker under queue_mutex.
+    std::vector<u8> undo_spare;
+    // Frozen loader image for internal snapshots only. Cleared with the history.
+    std::vector<u8> program_image;
 };
 
 } // namespace Core

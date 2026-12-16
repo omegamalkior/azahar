@@ -1529,7 +1529,9 @@ void VramBackupHandler::SaveVRAMBank(size_t bank_id) {
                                                  Memory::FlushMode::Flush);
 
     u8* data = system.Memory().GetPointer(bank_vaddr);
-    memcpy(vram_backup[bank_id].data(), data, VRAM_BACKUP_BANK_SIZE);
+    // Most games never leave the application. Avoid allocating 6 MiB
+    // and scanning it on every capture until a bank is actually saved.
+    vram_backup[bank_id].assign(data, data + VRAM_BACKUP_BANK_SIZE);
 }
 
 void VramBackupHandler::RestoreVRAMBank(size_t bank_id) {
@@ -1538,7 +1540,12 @@ void VramBackupHandler::RestoreVRAMBank(size_t bank_id) {
     VAddr bank_vaddr = Memory::VRAM_VADDR + bank_id * VRAM_BACKUP_BANK_SIZE;
 
     u8* data = system.Memory().GetPointer(bank_vaddr);
-    memcpy(data, vram_backup[bank_id].data(), VRAM_BACKUP_BANK_SIZE);
+    const auto& bank = vram_backup[bank_id];
+    if (bank.size() == VRAM_BACKUP_BANK_SIZE) {
+        memcpy(data, bank.data(), VRAM_BACKUP_BANK_SIZE);
+    } else {
+        memset(data, 0, VRAM_BACKUP_BANK_SIZE);
+    }
 
     system.Memory().RasterizerFlushVirtualRegion(bank_vaddr, VRAM_BACKUP_BANK_SIZE,
                                                  Memory::FlushMode::Invalidate);

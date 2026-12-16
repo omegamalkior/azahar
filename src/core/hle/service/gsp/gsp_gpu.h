@@ -130,11 +130,7 @@ private:
 
 class VramBackupHandler {
 public:
-    VramBackupHandler() : system(Core::Global<Core::System>()) {
-        for (auto& v : vram_backup) {
-            v.resize(VRAM_BACKUP_BANK_SIZE);
-        }
-    }
+    VramBackupHandler() : system(Core::Global<Core::System>()) {}
 
     // TODO(PabloMK7): Figure out what each state means
     enum class State : u32 { STATE_0, STATE_1, STATE_2 };
@@ -182,6 +178,13 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         for (size_t i = 0; i < BANK_COUNT; i++) {
+            // Empty banks represent the initial all-zero backup. Preserve
+            // the original fixed-length bank contents in ordinary files.
+            if constexpr (Archive::is_saving::value) {
+                if (!Core::RewindMem::compact_archive && vram_backup[i].empty()) {
+                    vram_backup[i].resize(VRAM_BACKUP_BANK_SIZE);
+                }
+            }
             ar& vram_backup[i];
         }
 

@@ -5,10 +5,10 @@
 #pragma once
 
 #include <algorithm>
-#include <stdexcept>
-#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
+#include <stdexcept>
 #include <optional>
 #include <string>
 #include <boost/serialization/array.hpp>
@@ -175,8 +175,22 @@ private:
                 u8* const p0 = pointers.raw[i];
                 u32 j = i + 1;
                 if (!first || !p0) {
-                    while (j < n && pointers.raw[j] == nullptr) {
-                        j++;
+                    // Only Memory has a non-null pointer. The compact attribute
+                    // array (one byte per page) is already hot from the archive.
+                    // Check raw at a candidate in case its backing is absent.
+                    static_assert(sizeof(PageType) == 1);
+                    while (j < n) {
+                        const auto* next = static_cast<const PageType*>(std::memchr(
+                            attributes.data() + j, static_cast<int>(PageType::Memory), n - j));
+                        if (!next) {
+                            j = n;
+                            break;
+                        }
+                        j = static_cast<u32>(next - attributes.data());
+                        if (pointers.raw[j]) {
+                            break;
+                        }
+                        ++j;
                     }
                 } else {
                     const u64 room = std::max<u64>(1, (start.GetSize() + CITRA_PAGE_SIZE - 1) /
@@ -208,11 +222,21 @@ private:
                 }
                 const auto end = i + count;
                 if (!mem) {
-                    // The raw mirror is null on unmapped pages. Skip writing
-                    // identical empty references across most of the 4 GiB VA.
-                    for (; i < end; ++i) {
-                        if (pointers.raw[i]) {
-                            pointers[i] = MemoryRef{};
+                    // Attributes now describe the restored state. Look at
+                    // the old raw mirror before skipping a group on load.
+                    static constexpr std::array<u8*, 512> empty{};
+                    while (i < end) {
+                        const u32 span = std::min<u32>(end - i, static_cast<u32>(empty.size()));
+                        if (std::memcmp(pointers.raw.data() + i, empty.data(),
+                                        span * sizeof(u8*)) == 0) {
+                            i += span;
+                            continue;
+                        }
+                        const auto limit = i + span;
+                        for (; i < limit; ++i) {
+                            if (pointers.raw[i]) {
+                                pointers[i] = MemoryRef{};
+                            }
                         }
                     }
                 } else {
@@ -233,6 +257,7 @@ struct RewindTableSet {
     bool loading_objects = false;
     std::vector<std::weak_ptr<PageTable>> original;
     std::vector<std::shared_ptr<PageTable>> active;
+    std::vector<u8>* program_image = nullptr;
 };
 extern thread_local RewindTableSet* rewind_tables;
 

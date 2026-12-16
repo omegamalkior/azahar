@@ -2,7 +2,10 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <sstream>
 #include <cryptopp/hex.h>
@@ -335,13 +338,55 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
 
 namespace {
 // Local change (2026-12-11): uncompressed in-memory (de)serialization for rewind.
+// Only internal rewind captures use this stream. The file save-state
+// format is independent. Omit full zero blocks before copying into a
+// snapshot and before sending it to the compressor. A span describes
+// literal bytes followed by a run of zeros in the logical stream.
+struct RewindSpan {
+    u64 literal;
+    u64 zero;
+};
+static constexpr std::array<u8, 16384> ZeroBlock{};
+
 class VectorOutBuf : public std::streambuf {
 public:
-    explicit VectorOutBuf(std::vector<u8>& v_) : v{v_} {}
+    explicit VectorOutBuf(std::vector<u8>& v_) : v{v_} {
+        v.resize(sizeof(RewindSpan));
+    }
+
+    void Finish() {
+        CloseSpan(0);
+    }
 
 protected:
     std::streamsize xsputn(const char* s, std::streamsize n) override {
-        v.insert(v.end(), reinterpret_cast<const u8*>(s), reinterpret_cast<const u8*>(s) + n);
+        if (n <= 0) {
+            return 0;
+        }
+        const auto* begin = reinterpret_cast<const u8*>(s);
+        const auto* end = begin + n;
+        const auto* scan = begin;
+        while (end - scan >= static_cast<std::ptrdiff_t>(ZeroBlock.size())) {
+            if (std::memcmp(scan, ZeroBlock.data(), ZeroBlock.size()) != 0) {
+                scan += ZeroBlock.size();
+                continue;
+            }
+            if (begin != scan) {
+                v.insert(v.end(), begin, scan);
+            }
+            begin = scan;
+            do {
+                scan += ZeroBlock.size();
+            } while (end - scan >= static_cast<std::ptrdiff_t>(ZeroBlock.size()) &&
+                     std::memcmp(scan, ZeroBlock.data(), ZeroBlock.size()) == 0);
+            CloseSpan(static_cast<u64>(scan - begin));
+            header = v.size();
+            v.resize(header + sizeof(RewindSpan));
+            begin = scan;
+        }
+        if (begin != end) {
+            v.insert(v.end(), begin, end);
+        }
         return n;
     }
     int_type overflow(int_type c) override {
@@ -352,18 +397,52 @@ protected:
     }
 
 private:
+    void CloseSpan(u64 zeros) {
+        const RewindSpan span{v.size() - header - sizeof(RewindSpan), zeros};
+        std::memcpy(v.data() + header, &span, sizeof(span));
+    }
+
     std::vector<u8>& v;
+    std::size_t header = 0;
 };
 
 class MemInBuf : public std::streambuf {
 public:
     MemInBuf(const u8* p, std::size_t n, std::function<void()> next)
-        : service{std::move(next)} {
-        char* b = const_cast<char*>(reinterpret_cast<const char*>(p));
-        setg(b, b, b + n);
-    }
+        : input{p}, remaining{n}, service{std::move(next)} {}
 
 protected:
+    int_type underflow() override {
+        if (gptr() != egptr()) {
+            return traits_type::to_int_type(*gptr());
+        }
+        if (!zeros) {
+            if (remaining < sizeof(RewindSpan)) {
+                return traits_type::eof();
+            }
+            RewindSpan span;
+            std::memcpy(&span, input, sizeof(span));
+            input += sizeof(span);
+            remaining -= sizeof(span);
+            if (span.literal > remaining || (!span.literal && !span.zero)) {
+                return traits_type::eof();
+            }
+            zeros = span.zero;
+            if (span.literal) {
+                char* b = const_cast<char*>(reinterpret_cast<const char*>(input));
+                setg(b, b, b + span.literal);
+                input += span.literal;
+                remaining -= span.literal;
+                return traits_type::to_int_type(*gptr());
+            }
+        }
+        const auto n = std::min<u64>(zeros, ZeroBlock.size());
+        char* b = const_cast<char*>(reinterpret_cast<const char*>(ZeroBlock.data()));
+        setg(b, b, b + n);
+        zeros -= n;
+        return traits_type::to_int_type(*gptr());
+    }
+
     // Boost reads through sgetn. During an internal rewind, service the
     // stream on the emulation thread even in a large service object graph.
     std::streamsize xsgetn(char* dst, std::streamsize size) override {
@@ -379,6 +458,9 @@ protected:
     }
 
 private:
+    const u8* input;
+    std::size_t remaining;
+    u64 zeros = 0;
     std::function<void()> service;
     unsigned int reads = 0;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
@@ -389,8 +471,11 @@ void System::SerializeRaw(std::vector<u8>& out) const {
     out.clear();
     VectorOutBuf buf{out};
     std::ostream os{&buf};
-    oarchive oa{os};
-    oa&* this;
+    {
+        oarchive oa{os};
+        oa&* this;
+    }
+    buf.Finish();
 }
 
 void System::DeserializeRaw(const u8* data, std::size_t size) {

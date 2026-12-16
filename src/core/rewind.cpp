@@ -240,6 +240,7 @@ void Rewind::Clear(bool free_memory) {
     rewinding = false;
     loaded_this_hold = false;
     tracked_fcram = nullptr;
+    std::vector<u8>().swap(program_image);
     {
         std::scoped_lock lock{entries_mutex};
         video.clear();
@@ -264,6 +265,7 @@ void Rewind::Clear(bool free_memory) {
         std::scoped_lock lock{queue_mutex};
         buffered_entry.reset();
         buffer_pool.clear();
+        undo_spare = {};
     }
 }
 
@@ -274,8 +276,7 @@ Clock::time_point Rewind::SnapshotWaitDeadline(Clock::time_point deadline) {
     snapshot_deadline = {};
     if (PerfStats::vblank_rate_multiplier.load() != 2 || rewinding || held_request ||
         !Settings::values.rewind_enabled.GetValue() || Settings::GetFrameLimit() != 100 ||
-        !shadow || !system.perf_stats ||
-        system.perf_stats->GetGameFrameCount() == last_frame_count) {
+        !shadow || !system.perf_stats) {
         return deadline;
     }
     const auto interval =
@@ -286,7 +287,7 @@ Clock::time_point Rewind::SnapshotWaitDeadline(Clock::time_point deadline) {
         return deadline;
     }
     snapshot_deadline = deadline;
-    return deadline - std::chrono::microseconds(6000);
+    return deadline - std::chrono::microseconds(7600);
 }
 
 bool Rewind::Tick() {
@@ -431,9 +432,21 @@ bool Rewind::Tick() {
     // At severe slowdown a wall-clock interval can contain only a handful
     // of frames. Keep at most two snapshots per configured game interval,
     // retaining the usual cadence at normal speed and during fast-forward.
-    if (new_frame && due - last_snapshot >= interval &&
+    // A game's top buffer swap and the VBlank limiter can be in different
+    // slices. If the swap arrives first, let the limiter donate its slack.
+    // Without a wait (GPU-bound) take the next ordinary frame boundary.
+    const bool paced = shadow && PerfStats::vblank_rate_multiplier.load() == 2 &&
+                       Settings::GetFrameLimit() == 100;
+    const bool in_wait = scheduled.time_since_epoch().count() != 0;
+    if ((in_wait || (new_frame && (!paced || due - last_snapshot >=
+                                             interval + std::chrono::milliseconds(9)))) &&
+        due - last_snapshot >= interval &&
         (entries.empty() || play_time < entries.back()->t ||
          play_time - entries.back()->t >= std::chrono::duration<double>(interval).count() / 2)) {
+        if (RewindDiagnostic::Enabled()) {
+            const double lead_ms = in_wait ? Ms(scheduled - now) : 0.0;
+            RewindDiagnostic::Emit('D', frame, &lead_ms, sizeof(lead_ms));
+        }
         last_snapshot = due;
         TakeSnapshot(now);
     }
@@ -486,6 +499,11 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
         std::vector<u32> pages;
         std::vector<u8> undo;
         pages.reserve(dirty.size());
+        {
+            std::scoped_lock lock{queue_mutex};
+            undo.swap(undo_spare);
+        }
+        undo.clear();
         undo.reserve(dirty.size() * PageSize);
         for (const u32 p : dirty) {
             u8* cur = fcram + p * PageSize;
@@ -516,29 +534,49 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
                 raw = std::move(prev->undo);
             }
             auto z = Common::Compression::CompressDataZSTD(raw, 1);
-            std::scoped_lock lock{entries_mutex};
-            if (prev->has_undo) {
-                prev->undo = std::move(z);
-                prev->undo_compressed = true;
+            {
+                std::scoped_lock lock{entries_mutex};
+                if (prev->has_undo) {
+                    prev->undo = std::move(z);
+                    prev->undo_compressed = true;
+                }
+            }
+            // Keep an ordinary working set resident but release large scene changes.
+            if (raw.capacity() <= (8u << 20)) {
+                std::scoped_lock lock{queue_mutex};
+                if (raw.capacity() > undo_spare.capacity()) {
+                    undo_spare.swap(raw);
+                }
             }
         });
     }
     const auto t1 = Clock::now();
 
+    constexpr std::size_t ArchiveReserve = 32u << 20;
     {
         std::scoped_lock lock{queue_mutex};
         if (!buffer_pool.empty()) {
             buffered_entry.reset();
+            // A decoded snapshot has exact size. Prefer the other, already
+            // provisioned output buffer to avoid faulting a new allocation
+            // on the first regular capture after a long rewind.
+            if (buffer_pool.size() == 2 && buffer_pool.back().capacity() < ArchiveReserve &&
+                buffer_pool.front().capacity() > buffer_pool.back().capacity()) {
+                buffer_pool.front().swap(buffer_pool.back());
+            }
             raw_archive = std::move(buffer_pool.back());
             buffer_pool.pop_back();
         }
     }
-    if (raw_archive.capacity() < (32u << 20)) {
-        raw_archive.reserve(32u << 20);
-    }
+    const auto old_capacity = raw_archive.capacity();
+    // SerializeRaw overwrites all bytes. Never relocate the old archive
+    // during a reserve, even when there was only one buffer available.
+    raw_archive.clear();
+    raw_archive.reserve(ArchiveReserve);
     RewindMem::skip_fcram_on_save = true;
     RewindMem::compact_archive = true;
     Memory::RewindTableSet page_tables;
+    page_tables.program_image = &program_image;
     Memory::rewind_tables = &page_tables;
     system.rewind_serializing = true;
     try {
@@ -600,6 +638,14 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
     EnforceLimits();
 
     const double ms = Ms(t2 - t0);
+    if (RewindDiagnostic::Enabled()) {
+        const auto& sections = system.rewind_section_ms;
+        const double times[] = {Ms(t1 - t0), Ms(t2 - t1), Ms(Clock::now() - t2),
+                                static_cast<double>(old_capacity), static_cast<double>(archive_size),
+                                sections[0], sections[1], sections[2], sections[3],
+                                sections[4], sections[5], sections[6], sections[7]};
+        RewindDiagnostic::Emit('d', snapshot_count + 1, times, sizeof(times));
+    }
     snapshot_count++;
     snapshot_ms_sum += ms;
     snapshot_ms_max = std::max(snapshot_ms_max, ms);
@@ -790,6 +836,7 @@ bool Rewind::LoadEntry(std::size_t index) {
     RewindMem::fcram_load_source = shadow.get();
     RewindMem::compact_archive = true;
     Memory::RewindTableSet page_tables;
+    page_tables.program_image = &program_image;
     page_tables.original = target->tables;
     Memory::rewind_tables = &page_tables;
     system.rewind_loading = true;
@@ -823,6 +870,10 @@ bool Rewind::LoadEntry(std::size_t index) {
     {
         std::scoped_lock lock{queue_mutex};
         if (buffer_pool.size() == 2) {
+            // Retain the larger spare across a chain of decoded snapshots.
+            if (buffer_pool.front().capacity() < buffer_pool.back().capacity()) {
+                buffer_pool.front().swap(buffer_pool.back());
+            }
             auto drop = std::make_shared<std::vector<u8>>(std::move(buffer_pool.back()));
             buffer_pool.pop_back();
             jobs.emplace_back([drop = std::move(drop)]() mutable { drop.reset(); });

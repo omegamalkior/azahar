@@ -362,7 +362,7 @@ private:
         bool save_n3ds_ram = Settings::values.is_new_3ds.GetValue();
         ar & save_n3ds_ram;
         ar& boost::serialization::make_binary_object(vram.get(), Memory::VRAM_SIZE);
-        // Local change (2026-12-11): rewind snapshots keep FCRAM outside the archive.
+        // Rewind keeps FCRAM separate from the compact virtual page tables.
         if (Archive::is_saving::value && Core::RewindMem::skip_fcram_on_save) {
         } else if (Archive::is_loading::value && Core::RewindMem::fcram_load_source) {
             Core::RewindMem::RestoreFcram(fcram.get());

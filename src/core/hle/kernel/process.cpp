@@ -86,7 +86,30 @@ CodeSet::~CodeSet() {}
 template <class Archive>
 void CodeSet::serialize(Archive& ar, const unsigned int) {
     ar& boost::serialization::base_object<Object>(*this);
-    ar & memory;
+    // CodeSet retains the original program image. The writable guest copy
+    // is tracked independently by the normal FCRAM rewind history.
+    auto* image = Memory::rewind_tables ? Memory::rewind_tables->program_image : nullptr;
+    if (!image) {
+        ar & memory;
+    } else {
+        bool shared = false;
+        if constexpr (Archive::is_saving::value) {
+            if (image->empty() && memory.size() >= (256u << 10) &&
+                memory.size() <= (12u << 20)) {
+                *image = memory;
+            }
+            shared = !image->empty() && memory == *image;
+        }
+        ar & shared;
+        if (!shared) {
+            ar & memory;
+        } else if constexpr (Archive::is_loading::value) {
+            if (image->empty()) {
+                throw std::runtime_error("Missing internal rewind program image");
+            }
+            memory = *image;
+        }
+    }
     ar & segments;
     ar & entrypoint;
     ar & name;

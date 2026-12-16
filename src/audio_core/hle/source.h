@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <type_traits>
 #include <boost/serialization/binary_object.hpp>
 #include <boost/serialization/array.hpp>
 #include "audio_core/audio_types.h"
@@ -276,7 +277,15 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar & state;
-        ar & current_frame;
+        if (Core::RewindMem::compact_archive) {
+            // This private stream never crosses a process or architecture.
+            // Save interleaved sample pairs in one transfer per source.
+            static_assert(std::is_trivially_copyable_v<StereoFrame16>);
+            static_assert(sizeof(StereoFrame16) == samples_per_frame * sizeof(s16) * 2);
+            ar& boost::serialization::make_binary_object(current_frame.data(), sizeof(current_frame));
+        } else {
+            ar & current_frame;
+        }
     }
     friend class boost::serialization::access;
 };

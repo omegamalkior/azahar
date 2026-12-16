@@ -129,6 +129,7 @@ private:
         ar & pipe_data;
         ar & pending_stop;
         ar & reply_frames;
+        // Each source handles its own sample layout for rewind and disk states.
         ar & sources;
         ar & mixers;
         // interrupt_handler is reregistered when loading state from DSP_DSP

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <new>
 #include <span>
 #include <string>
@@ -434,12 +435,15 @@ bool Rewind::Tick() {
     // retaining the usual cadence at normal speed and during fast-forward.
     // A game's top buffer swap and the VBlank limiter can be in different
     // slices. If the swap arrives first, let the limiter donate its slack.
-    // Without a wait (GPU-bound) take the next ordinary frame boundary.
+    // When the game is already late, prefer the next limiter wait over
+    // adding more load to a missed frame. Bound this to 50 ms or a quarter
+    // of the requested interval so a sustained GPU bottleneck still records.
+    const auto grace = std::min(interval / 4, std::chrono::milliseconds(50));
     const bool paced = shadow && PerfStats::vblank_rate_multiplier.load() == 2 &&
                        Settings::GetFrameLimit() == 100;
     const bool in_wait = scheduled.time_since_epoch().count() != 0;
     if ((in_wait || (new_frame && (!paced || due - last_snapshot >=
-                                             interval + std::chrono::milliseconds(9)))) &&
+                                             interval + grace))) &&
         due - last_snapshot >= interval &&
         (entries.empty() || play_time < entries.back()->t ||
          play_time - entries.back()->t >= std::chrono::duration<double>(interval).count() / 2)) {
@@ -481,11 +485,11 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
     const auto t0 = Clock::now();
     u8* fcram = system.Memory().GetFCRAMPointer(0);
     std::size_t dirty_count = 0, changed = 0;
-    if (fcram != tracked_fcram || !shadow || entries.empty()) {
-        if (!Baseline(fcram)) {
-            return;
-        }
-    } else {
+    std::vector<u32> pages;
+    std::vector<u8> undo;
+    std::future<void> delta;
+    const bool baseline = fcram != tracked_fcram || !shadow || entries.empty();
+    const auto collect = [this, fcram, &pages, &undo, &changed, &dirty_count] {
         if (!RewindMem::TakeDirtyPages(fcram, FcramSize, dirty)) {
             // No write tracking: compare every page.
             dirty.clear();
@@ -496,8 +500,6 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
             }
         }
         dirty_count = dirty.size();
-        std::vector<u32> pages;
-        std::vector<u8> undo;
         pages.reserve(dirty.size());
         {
             std::scoped_lock lock{queue_mutex};
@@ -516,6 +518,74 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
             std::memcpy(sh, cur, PageSize);
         }
         changed = pages.size();
+    };
+    if (baseline) {
+        if (!Baseline(fcram)) {
+            return;
+        }
+    } else if (PerfStats::vblank_rate_multiplier.load() == 2) {
+        // Both tasks see the same frozen guest. The archive does not touch
+        // FCRAM or the private undo shadow. Publish only after both finish.
+        try {
+            delta = std::async(std::launch::async, collect);
+        } catch (const std::system_error&) {
+            collect();
+        }
+    } else {
+        collect();
+    }
+    const auto t1 = Clock::now();
+
+    constexpr std::size_t ArchiveReserve = 32u << 20;
+    {
+        std::scoped_lock lock{queue_mutex};
+        if (!buffer_pool.empty()) {
+            buffered_entry.reset();
+            // A decoded snapshot has exact size. Prefer the other, already
+            // provisioned output buffer to avoid faulting a new allocation
+            // on the first regular capture after a long rewind.
+            if (buffer_pool.size() == 2 && buffer_pool.back().capacity() < ArchiveReserve &&
+                buffer_pool.front().capacity() > buffer_pool.back().capacity()) {
+                buffer_pool.front().swap(buffer_pool.back());
+            }
+            raw_archive = std::move(buffer_pool.back());
+            buffer_pool.pop_back();
+        }
+    }
+    const auto old_capacity = raw_archive.capacity();
+    // SerializeRaw overwrites all bytes. Never relocate the old archive
+    // during a reserve, even when there was only one buffer available.
+    raw_archive.clear();
+    raw_archive.reserve(ArchiveReserve);
+    RewindMem::skip_fcram_on_save = true;
+    RewindMem::compact_archive = true;
+    Memory::RewindTableSet page_tables;
+    page_tables.program_image = &program_image;
+    Memory::rewind_tables = &page_tables;
+    system.rewind_serializing = true;
+    try {
+        system.SerializeRaw(raw_archive);
+        if (delta.valid()) {
+            delta.get();
+        }
+    } catch (const std::exception& e) {
+        if (delta.valid()) {
+            delta.wait();
+        }
+        RewindMem::compact_archive = false;
+        RewindMem::skip_fcram_on_save = false;
+        Memory::rewind_tables = nullptr;
+        system.rewind_serializing = false;
+        LOG_ERROR(Core, "Rewind: snapshot failed: {}", e.what());
+        Clear(false);
+        return;
+    }
+    RewindMem::compact_archive = false;
+    RewindMem::skip_fcram_on_save = false;
+    system.rewind_serializing = false;
+
+    Memory::rewind_tables = nullptr;
+    if (!baseline) {
         auto prev = entries.back();
         {
             std::scoped_lock lock{entries_mutex};
@@ -550,51 +620,6 @@ void Rewind::TakeSnapshot(Clock::time_point now) {
             }
         });
     }
-    const auto t1 = Clock::now();
-
-    constexpr std::size_t ArchiveReserve = 32u << 20;
-    {
-        std::scoped_lock lock{queue_mutex};
-        if (!buffer_pool.empty()) {
-            buffered_entry.reset();
-            // A decoded snapshot has exact size. Prefer the other, already
-            // provisioned output buffer to avoid faulting a new allocation
-            // on the first regular capture after a long rewind.
-            if (buffer_pool.size() == 2 && buffer_pool.back().capacity() < ArchiveReserve &&
-                buffer_pool.front().capacity() > buffer_pool.back().capacity()) {
-                buffer_pool.front().swap(buffer_pool.back());
-            }
-            raw_archive = std::move(buffer_pool.back());
-            buffer_pool.pop_back();
-        }
-    }
-    const auto old_capacity = raw_archive.capacity();
-    // SerializeRaw overwrites all bytes. Never relocate the old archive
-    // during a reserve, even when there was only one buffer available.
-    raw_archive.clear();
-    raw_archive.reserve(ArchiveReserve);
-    RewindMem::skip_fcram_on_save = true;
-    RewindMem::compact_archive = true;
-    Memory::RewindTableSet page_tables;
-    page_tables.program_image = &program_image;
-    Memory::rewind_tables = &page_tables;
-    system.rewind_serializing = true;
-    try {
-        system.SerializeRaw(raw_archive);
-    } catch (const std::exception& e) {
-        RewindMem::compact_archive = false;
-        RewindMem::skip_fcram_on_save = false;
-        Memory::rewind_tables = nullptr;
-        system.rewind_serializing = false;
-        LOG_ERROR(Core, "Rewind: snapshot failed: {}", e.what());
-        Clear(false);
-        return;
-    }
-    RewindMem::compact_archive = false;
-    RewindMem::skip_fcram_on_save = false;
-    system.rewind_serializing = false;
-
-    Memory::rewind_tables = nullptr;
     auto entry = std::make_shared<Entry>();
 #if CITRA_ARCH(x86_64)
     if (Settings::values.use_cpu_jit && system.GPU().SupportsRewindPreparation()) {

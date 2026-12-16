@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <sstream>
 #include <cryptopp/hex.h>
 #include <fmt/ranges.h>
@@ -17,6 +18,9 @@
 #include "common/swap.h"
 #include "common/zstd_compression.h"
 #include "core/core.h"
+#include "common/settings.h"
+#include "core/memory.h"
+#include "core/perf_stats.h"
 #include "core/rewind.h"
 #include "core/loader/loader.h"
 #include "core/movie.h"
@@ -354,6 +358,32 @@ public:
         v.resize(sizeof(RewindSpan));
     }
 
+    // These banks cannot change during a synchronous rewind save. Check
+    // their zero blocks alongside the timing, CPU and service archives.
+    // Keep the original span order and only reuse a scan of the exact bank.
+    void ScanBanks(Memory::MemorySystem& memory) {
+        vram = memory.GetPhysicalPointer(Memory::VRAM_PADDR);
+        if (Settings::values.is_new_3ds.GetValue()) {
+            extra = memory.GetPhysicalPointer(Memory::N3DS_EXTRA_RAM_PADDR);
+        }
+        try {
+            scan_banks = std::async(std::launch::async, [this] {
+                const auto scan = [](const u8* p, auto& mask) {
+                    if (!p) return;
+                    for (auto& zero : mask) {
+                        zero = std::memcmp(p, ZeroBlock.data(), ZeroBlock.size()) == 0;
+                        p += ZeroBlock.size();
+                    }
+                };
+                scan(vram, vram_zero);
+                scan(extra, extra_zero);
+            });
+        } catch (const std::system_error&) {
+            // Fall back to checking inline when the worker is unavailable.
+            vram = extra = nullptr;
+        }
+    }
+
     void Finish() {
         CloseSpan(0);
     }
@@ -365,9 +395,24 @@ protected:
         }
         const auto* begin = reinterpret_cast<const u8*>(s);
         const auto* end = begin + n;
+        const u8* mask = nullptr;
+        if (begin == vram && n == Memory::VRAM_SIZE) {
+            mask = vram_zero.data();
+        } else if (begin == extra && n == Memory::N3DS_EXTRA_RAM_SIZE) {
+            mask = extra_zero.data();
+        }
+        if (mask && scan_banks.valid()) {
+            scan_banks.get();
+        }
+        const auto blank = [mask, start = begin](const u8* p) {
+            if (mask) {
+                return mask[(p - start) / ZeroBlock.size()] != 0;
+            }
+            return std::memcmp(p, ZeroBlock.data(), ZeroBlock.size()) == 0;
+        };
         const auto* scan = begin;
         while (end - scan >= static_cast<std::ptrdiff_t>(ZeroBlock.size())) {
-            if (std::memcmp(scan, ZeroBlock.data(), ZeroBlock.size()) != 0) {
+            if (!blank(scan)) {
                 scan += ZeroBlock.size();
                 continue;
             }
@@ -378,7 +423,7 @@ protected:
             do {
                 scan += ZeroBlock.size();
             } while (end - scan >= static_cast<std::ptrdiff_t>(ZeroBlock.size()) &&
-                     std::memcmp(scan, ZeroBlock.data(), ZeroBlock.size()) == 0);
+                     blank(scan));
             CloseSpan(static_cast<u64>(scan - begin));
             header = v.size();
             v.resize(header + sizeof(RewindSpan));
@@ -404,6 +449,12 @@ private:
 
     std::vector<u8>& v;
     std::size_t header = 0;
+    const u8* vram = nullptr;
+    const u8* extra = nullptr;
+    std::array<u8, Memory::VRAM_SIZE / ZeroBlock.size()> vram_zero{};
+    std::array<u8, Memory::N3DS_EXTRA_RAM_SIZE / ZeroBlock.size()> extra_zero{};
+    // Declared last so a failed serialization joins before destroying the maps.
+    std::future<void> scan_banks;
 };
 
 class MemInBuf : public std::streambuf {
@@ -470,6 +521,9 @@ private:
 void System::SerializeRaw(std::vector<u8>& out) const {
     out.clear();
     VectorOutBuf buf{out};
+    if (rewind_serializing && PerfStats::vblank_rate_multiplier.load() == 2) {
+        buf.ScanBanks(*memory);
+    }
     std::ostream os{&buf};
     {
         oarchive oa{os};

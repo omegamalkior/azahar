@@ -703,12 +703,30 @@ void Rewind::EnforceLimits() {
         << 20;
     const auto max_age =
         std::chrono::seconds(std::max<u32>(2, Settings::values.rewind_max_seconds.GetValue()));
-    std::scoped_lock lock{entries_mutex};
+    // Expiring a second of history can free dozens of large allocations.
+    // Detach only unshared payloads. The entry, its index and its weak
+    // references still expire here on the emulation thread.
+    std::vector<std::vector<u8>> retired;
+    const std::size_t budget = PerfStats::vblank_rate_multiplier.load() == 2
+                                   ? std::min<std::size_t>(cap / 32, 12u << 20)
+                                   : 0;
+    std::size_t detached = 0;
+    const auto retire = [&](std::vector<u8>& data) {
+        const auto size = data.capacity();
+        if (size >= (16u << 10) && size <= budget - detached && retired.size() < 48) {
+            retired.push_back(std::move(data));
+            detached += size;
+        }
+    };
+    std::unique_lock lock{entries_mutex};
     // The video gets up to 60 % of the cap, the snapshots the rest.
     const std::size_t video_cap = cap / 10 * 6;
     const double oldest_t = play_time - static_cast<double>(max_age.count());
     while (video.size() > 2 && (video_bytes > video_cap || video.front()->t < oldest_t)) {
         video_bytes -= video.front()->data.size();
+        if (budget && video.front().use_count() == 1) {
+            retire(video.front()->data);
+        }
         video.pop_front();
     }
     const std::size_t snap_cap = cap - std::min(video_bytes, video_cap);
@@ -726,8 +744,29 @@ void Rewind::EnforceLimits() {
     // Expire snapshots on the same timeline as the recorded video.
     while (entries.size() > 1 && (total > snap_cap || entries.front()->t < oldest_t)) {
         total -= entries.front()->Bytes();
+        if (budget && entries.front().use_count() == 1) {
+            retire(entries.front()->archive);
+            retire(entries.front()->undo);
+        }
         entries.pop_front();
     }
+
+    const bool spare = total + video_bytes + detached <= cap;
+    lock.unlock();
+    if (retired.empty() || !spare) {
+        return;
+    }
+    {
+        std::scoped_lock queue_lock{queue_mutex};
+        if (jobs.size() > 3 || stop_worker) {
+            return;
+        }
+        // This job owns bytes only. Keep compression order intact and
+        // release the memory before accepting more work on a busy queue.
+        jobs.emplace_front([buffers = std::move(retired)]() mutable { buffers.clear(); });
+    }
+    queue_cv.notify_one();
+    RewindDiagnostic::Emit('x', detached);
 }
 
 void Rewind::Step() {
@@ -1277,7 +1316,7 @@ void Rewind::OnVideoFrame(const u8* pixels, u32 width, u32 height) {
             raw = std::move(vf->data);
             // Still in the list? (the byte count only tracks listed frames)
             const bool listed =
-                std::find(video.begin(), video.end(), vf) != video.end();
+                std::find(video.rbegin(), video.rend(), vf) != video.rend();
             if (listed) {
                 video_bytes -= raw.size();
                 video_bytes += z.size();

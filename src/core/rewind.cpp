@@ -1160,7 +1160,10 @@ void Rewind::PlayAudio(double stop_at, double elapsed) {
     };
     // A queued sink needs future audio. A push-only frontend instead needs
     // the samples since the last tick, including the final partial tick.
-    const u64 span = frames((buffered ? play_pos : play_time) - stop_at);
+    // Count the history once in source-clock units. Subtracting the changing
+    // FIFO fill from the wall-clock time left can move the end past a block
+    // already faded to zero and restart sound at the history floor.
+    const u64 span = frames(play_time - stop_at);
     const u64 target = buffered ? QueuedReserve : frames(play_time - play_pos);
     // After a stall longer than our entire reserve, do not replay missed
     // history late. Never discard queued samples from the producer thread.
@@ -1178,10 +1181,10 @@ void Rewind::PlayAudio(double stop_at, double elapsed) {
         audio_cursor = target - Reserve;
     }
     const u64 consumed = buffered ? queued : audio_cursor;
-    if (span <= consumed) {
+    if (span <= audio_cursor) {
         return;
     }
-    const u64 available = span - consumed;
+    const u64 available = span - audio_cursor;
     if (target <= consumed) {
         return;
     }
